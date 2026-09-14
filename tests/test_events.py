@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from agent_call.backends import _normalize_opencode_event
+from agent_call.backends import _normalize_opencode_event, _opencode_response_error
 from agent_call.credentials import read_credential
 from agent_call.events import format_event
 
@@ -53,6 +53,15 @@ class EventTests(unittest.TestCase):
         run.return_value.stdout = "from-pass\ncomment\n"
         self.assertEqual(read_credential("test/entry", "TEST_AGENT_PASSWORD"), "from-pass")
         run.assert_called_once()
+
+    def test_opencode_downstream_error_is_not_success_text(self):
+        error = _opencode_response_error(
+            {"finish": "stop"}, "Codex WebSocket 请求失败：Codex WS 超时"
+        )
+        self.assertIn("下游模型错误", error)
+
+    def test_normal_opencode_text_is_not_error(self):
+        self.assertIsNone(_opencode_response_error({"finish": "stop"}, "任务已完成"))
 
 
 if __name__ == "__main__":

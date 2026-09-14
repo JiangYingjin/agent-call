@@ -197,13 +197,17 @@ class OpenCodeBackend:
             for part in response.get("parts", [])
             if isinstance(part, dict) and part.get("type") == "text" and part.get("text")
         ]
+        text = "".join(texts)
+        error = _opencode_response_error(info, text)
+        if error:
+            raise BackendError(error)
         events = event_stream.events if event_stream and event_stream.events else [
             {"type": part.get("type"), **part}
             for part in response.get("parts", [])
             if isinstance(part, dict)
         ]
         return BackendResult(
-            "".join(texts),
+            text,
             response_session_id,
             events=events,
         )
@@ -385,6 +389,21 @@ def _normalize_opencode_event(
 
 def _without_type(value: dict[str, Any]) -> dict[str, Any]:
     return {key: item for key, item in value.items() if key != "type"}
+
+
+def _opencode_response_error(info: dict[str, Any], text: str) -> str | None:
+    """识别 OpenCode 未标记 error、却把下游失败写入 text 的响应。"""
+    response_error = info.get("error")
+    if response_error:
+        if isinstance(response_error, dict):
+            detail = response_error.get("message") or response_error.get("name")
+        else:
+            detail = str(response_error)
+        return f"OpenCode Agent 返回错误：{detail or '未知错误'}"
+    known_prefixes = ("Codex WebSocket 请求失败：", "Codex WebSocket 建连失败：")
+    if text.startswith(known_prefixes):
+        return f"OpenCode 下游模型错误：{text}"
+    return None
 
 
 def _emit(callback: EventCallback | None, event: dict[str, Any]) -> None:
