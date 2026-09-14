@@ -1,0 +1,64 @@
+# agent-call / `ac`
+
+`ac` 是一个最小的有状态 Agent 调用原语：它把稳定的外层会话 ID 映射到 Kilo 或 OpenCode 的具体会话，并让同一会话可以跨进程连续执行。
+
+## 安装
+
+```bash
+uv tool install --editable ~/proj/agent-call
+```
+
+前置条件：
+
+- Kilo 后端：本机可执行 `kilo`，并连接 `kilo serve`（默认 `http://127.0.0.1:8038`）。
+- OpenCode 后端：本机 OpenCode Web/API 监听 8036，并设置 `OPENCODE_SERVER_PASSWORD`。
+
+## 快速开始
+
+```bash
+# 默认使用 Kilo；没有会话 ID 时创建新会话
+ac "分析当前项目结构"
+
+# 显式继续一个 ac 外层会话
+ac -s ac_xxx "根据刚才的分析继续实施"
+
+# 在 Flow 中串行复用同一个会话
+(
+  export AC_SESSION_ID=researcher
+  export AC_STATE_DB="$HOME/.local/state/ac/state.db"
+  ac "完成第一步调研"
+  ac "继续调研并整理结论"
+)
+
+# 选择 OpenCode 8036
+ac --backend opencode --model luna-fast "检查当前项目"
+```
+
+没有 `-s/--session` 且没有 `AC_SESSION_ID` 时，`ac` 自动创建新的外层会话。`-s` 优先于环境变量；二者同时存在但不一致时会报错。同一编排任务必须使用同一个 `AC_STATE_DB`，否则外层 ID 找不到原来的后端映射，会被当作新会话。
+
+## 配置
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| `AC_STATE_DB` | `~/.local/state/ac/state.db` | 外层会话映射数据库 |
+| `AC_SESSION_ID` | 空 | 默认使用的外层会话 ID |
+| `AC_BACKEND` | `kilo` | 默认后端 |
+| `AC_MODEL` | `gateway/kilo` | 默认模型；`luna-fast` 会规范化为 `gateway/luna-fast` |
+| `AC_KILO_SERVER` | `http://127.0.0.1:8038` | Kilo 服务地址 |
+| `AC_OPENCODE_SERVER` | `http://127.0.0.1:8036` | OpenCode 服务地址 |
+| `KILO_SERVER_PASSWORD` | 由 Kilo 读取 | 不由 `ac` 写入或打印 |
+| `OPENCODE_SERVER_PASSWORD` | 空 | OpenCode Basic auth 密码 |
+
+认证信息只从环境变量或后端自身配置读取，不通过命令行参数传递。
+
+## 输出与故障排除
+
+默认模式将 Agent 文本写入 stdout，会话信息和错误写入 stderr。`--json` 输出单个 JSON 对象，适合 Flow 或其他脚本解析；错误时退出码非零，并包含外层会话 ID。
+
+如果出现上下文串线，先检查是否错误继承了 `AC_SESSION_ID`，以及是否有两个进程同时使用同一个会话。`ac` 会对同一外层会话加锁，并固定其 backend、model、cwd 和 server。
+
+## 技术文档
+
+- [代码结构](docs/STRUCTURE.md)
+- [架构与设计决策](docs/ARCHITECTURE.md)
+- [命令参考](docs/COMMANDS.md)

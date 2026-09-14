@@ -1,0 +1,237 @@
+"""Agent 原语：外层会话解析、持久化和后端调用。"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .backends import KiloBackend, OpenCodeBackend
+from .observability import log_path_for_run_id, make_run_id
+from .store import SessionStore
+
+DEFAULT_BACKEND = "kilo"
+DEFAULT_MODEL = "gateway/kilo"
+BACKENDS = {"kilo": KiloBackend, "opencode": OpenCodeBackend}
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+
+
+@dataclass(frozen=True)
+class AgentResult:
+    conversation_id: str
+    backend_session_id: str
+    backend: str
+    model: str
+    cwd: str
+    server_url: str
+    text: str
+    events: list[dict[str, Any]]
+
+
+class AgentError(RuntimeError):
+    """包含外层会话 ID 的可诊断调用错误。"""
+
+    def __init__(self, conversation_id: str, cause: Exception):
+        super().__init__(f"会话 {conversation_id}：{cause}")
+        self.conversation_id = conversation_id
+        self.cause = cause
+
+
+def run_agent(
+    prompt: str,
+    *,
+    session_id: str | None = None,
+    backend: str | None = None,
+    model: str | None = None,
+    cwd: str | None = None,
+    server_url: str | None = None,
+    timeout: float = 0,
+    store: SessionStore | None = None,
+) -> AgentResult:
+    store = store or SessionStore()
+    conversation_id = _resolve_session_id(session_id)
+    _validate_id(conversation_id)
+
+    with store.lock(conversation_id):
+        record = store.get(conversation_id)
+        try:
+            if record is None:
+                backend_name = backend or os.environ.get("AC_BACKEND", DEFAULT_BACKEND)
+                model_name = _normalize_model(model or os.environ.get("AC_MODEL", DEFAULT_MODEL))
+                cwd_name = _resolve_cwd(cwd, None)
+                server = _resolve_server(backend_name, server_url, None)
+                record = store.create(
+                    conversation_id,
+                    backend=backend_name,
+                    cwd=cwd_name,
+                    model=model_name,
+                    server_url=server,
+                )
+            else:
+                if backend and backend != record.backend:
+                    raise ValueError(
+                        f"会话已绑定 backend={record.backend}，不能改为 {backend}；请创建新会话"
+                    )
+                if model and _normalize_model(model) != record.model:
+                    raise ValueError(
+                        f"会话已绑定 model={record.model}，不能改为 {_normalize_model(model)}；请创建新会话"
+                    )
+                if cwd and _resolve_cwd(cwd, None) != record.cwd:
+                    raise ValueError(
+                        f"会话已绑定 cwd={record.cwd}，不能改为 {_resolve_cwd(cwd, None)}；请创建新会话"
+                    )
+                if server_url and server_url.rstrip("/") != record.server_url:
+                    raise ValueError(
+                        f"会话已绑定 server={record.server_url}，不能改为 {server_url}；请创建新会话"
+                    )
+
+            store.update(conversation_id, status="running", last_error="")
+            backend_impl = BACKENDS.get(record.backend)
+            if backend_impl is None:
+                raise ValueError(f"不支持的 Agent 后端：{record.backend}")
+            backend_session_id = record.backend_session_id
+            result = backend_impl(record.server_url, timeout=timeout).run(
+                prompt,
+                backend_session_id=backend_session_id,
+                cwd=record.cwd,
+                model=record.model,
+            )
+        except Exception as exc:
+            store.update(conversation_id, status="failed", last_error=str(exc))
+            raise AgentError(conversation_id, exc) from exc
+        store.update(
+            conversation_id,
+            backend_session_id=result.backend_session_id,
+            status="ready",
+            last_error="",
+        )
+
+    return AgentResult(
+        conversation_id=conversation_id,
+        backend_session_id=result.backend_session_id,
+        backend=record.backend,
+        model=record.model,
+        cwd=record.cwd,
+        server_url=record.server_url,
+        text=result.text,
+        events=result.events,
+    )
+
+
+class Agent:
+    """有状态 Agent 对象；`session_id` 保存的是 ac 外层会话 ID。"""
+
+    DEFAULT_MODEL = DEFAULT_MODEL
+
+    def __init__(
+        self,
+        *,
+        model: str = "",
+        backend: str = "",
+        cwd: str = "",
+        workspace: str = "",
+        session_id: str = "",
+        server_url: str = "",
+        timeout: float = 0,
+    ):
+        self.model = _normalize_model(model) if model else ""
+        self.backend = backend
+        self.cwd = cwd or workspace
+        self.workspace = self.cwd
+        self.session_id = session_id
+        self.backend_session_id = ""
+        self.server_url = server_url
+        self.timeout = timeout
+        self.last_log_path: Path | None = None
+
+    def run(self, prompt: str, prompt_file: str = "") -> str:
+        if prompt_file:
+            prompt = Path(prompt_file).read_text(encoding="utf-8")
+        run_id = make_run_id()
+        self.last_log_path = log_path_for_run_id(run_id)
+        print(f"[agent-call] log: {self.last_log_path}", file=sys.stderr)
+        try:
+            result = run_agent(
+                prompt,
+                session_id=self.session_id or None,
+                backend=self.backend or None,
+                model=self.model or None,
+                cwd=self.cwd or None,
+                server_url=self.server_url or None,
+                timeout=self.timeout,
+            )
+        except Exception as exc:
+            _append_log(self.last_log_path, prompt, error=str(exc))
+            raise
+        self.session_id = result.conversation_id
+        self.backend_session_id = result.backend_session_id
+        self.backend = result.backend
+        self.model = result.model
+        self.cwd = result.cwd
+        self.workspace = result.cwd
+        self.server_url = result.server_url
+        _append_log(self.last_log_path, prompt, result=result)
+        return result.text
+
+    def __call__(self, prompt: str = "", prompt_file: str = "") -> str:
+        return self.run(prompt, prompt_file)
+
+
+Call = Agent
+
+
+def _resolve_session_id(explicit: str | None) -> str:
+    inherited = os.environ.get("AC_SESSION_ID", "").strip()
+    explicit = (explicit or "").strip()
+    if explicit and inherited and explicit != inherited:
+        raise ValueError("-s/--session 与 AC_SESSION_ID 不一致")
+    return explicit or inherited or f"ac_{uuid.uuid4().hex[:24]}"
+
+
+def _resolve_cwd(requested: str | None, stored: str | None) -> str:
+    return str(Path(requested or stored or os.getcwd()).expanduser().resolve())
+
+
+def _resolve_server(backend: str, requested: str | None, stored: str | None) -> str:
+    if requested:
+        return requested.rstrip("/")
+    if stored:
+        return stored.rstrip("/")
+    env_name = "AC_OPENCODE_SERVER" if backend == "opencode" else "AC_KILO_SERVER"
+    default = "http://127.0.0.1:8036" if backend == "opencode" else "http://127.0.0.1:8038"
+    return os.environ.get(env_name, default).rstrip("/")
+
+
+def _normalize_model(model: str | None) -> str:
+    value = (model or "").strip()
+    if not value:
+        return DEFAULT_MODEL
+    if value.startswith("kilo/"):
+        value = value[len("kilo/") :]
+    return value if "/" in value else f"gateway/{value}"
+
+
+def _validate_id(value: str) -> None:
+    if not _ID_RE.fullmatch(value):
+        raise ValueError("session ID 只能包含字母、数字、点、下划线、冒号和短横线，长度不超过 128")
+
+
+def _append_log(path: Path | None, prompt: str, *, result: AgentResult | None = None, error: str = "") -> None:
+    if path is None:
+        return
+    with path.open("a", encoding="utf-8") as log_file:
+        log_file.write(f"prompt: {prompt.strip()}\n")
+        if result is not None:
+            log_file.write(f"session: {result.conversation_id}\n")
+            log_file.write(f"backend_session: {result.backend_session_id}\n")
+            log_file.write(f"model: {result.model}\n")
+            log_file.write(f"text:\n{result.text}\n")
+            if result.events:
+                log_file.write(f"events: {result.events!r}\n")
+        if error:
+            log_file.write(f"error: {error}\n")
+        log_file.write("\n")

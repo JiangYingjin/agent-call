@@ -1,0 +1,14 @@
+[project]
+name = "agent-call"
+version = "0.1.0"
+description = "Minimal stateful Agent primitive for Kilo and OpenCode"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+ac = "agent_call.cli:main"
+agent-call = "agent_call.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
