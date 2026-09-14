@@ -63,6 +63,8 @@ ac -v --backend opencode --model luna-fast "检查当前项目"
 
 如果出现上下文串线，先检查是否错误继承了 `AC_SESSION_ID`，以及是否有两个进程同时使用同一个会话。`ac` 会对同一外层会话加锁，并固定其 backend、model、cwd 和 server。
 
+OpenCode 返回 401 时，确认当前终端已导出与 `opencode-web` 相同的 `OPENCODE_SERVER_PASSWORD`；用户名默认是 `opencode`，需要时用 `OPENCODE_SERVER_USERNAME` 覆盖。PM2 中的服务环境不会自动注入到另一个终端进程。
+
 ## 技术文档
 
 - [代码结构](docs/STRUCTURE.md)

@@ -218,6 +218,11 @@ class OpenCodeBackend:
                 decoded = response.read().decode("utf-8")
         except HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:500]
+            if exc.code == 401:
+                detail = (
+                    "请检查 OPENCODE_SERVER_PASSWORD；用户名默认是 opencode，"
+                    "可用 OPENCODE_SERVER_USERNAME 覆盖"
+                )
             raise BackendError(f"OpenCode HTTP {exc.code}: {detail}") from exc
         except URLError as exc:
             raise BackendError(f"无法连接 OpenCode：{exc.reason}") from exc
