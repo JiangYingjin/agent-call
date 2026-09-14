@@ -13,6 +13,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+from .credentials import read_credential
+
 
 class BackendError(RuntimeError):
     """后端调用失败。"""
@@ -146,8 +148,8 @@ class OpenCodeBackend:
     def __init__(self, server_url: str, timeout: float = 0):
         self.server_url = server_url.rstrip("/")
         self.timeout = timeout or 3600
-        self.username = os.environ.get("OPENCODE_SERVER_USERNAME", "opencode")
-        self.password = os.environ.get("OPENCODE_SERVER_PASSWORD", "")
+        self.username = read_credential("opencode/web/username", "OPENCODE_SERVER_USERNAME") or "opencode"
+        self.password = read_credential("opencode/web/password", "OPENCODE_SERVER_PASSWORD")
 
     def run(
         self,

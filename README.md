@@ -51,7 +51,8 @@ ac -v --backend opencode --model luna-fast "检查当前项目"
 | `AC_KILO_SERVER` | `http://127.0.0.1:8038` | Kilo 服务地址 |
 | `AC_OPENCODE_SERVER` | `http://127.0.0.1:8036` | OpenCode 服务地址 |
 | `KILO_SERVER_PASSWORD` | 由 Kilo 读取 | 不由 `ac` 写入或打印 |
-| `OPENCODE_SERVER_PASSWORD` | 空 | OpenCode Basic auth 密码 |
+| `OPENCODE_SERVER_USERNAME` | `pass opencode/web/username` 或 `opencode` | OpenCode Basic auth 用户名，环境变量优先 |
+| `OPENCODE_SERVER_PASSWORD` | `pass opencode/web/password` 或空 | OpenCode Basic auth 密码，环境变量优先 |
 
 认证信息只从环境变量或后端自身配置读取，不通过命令行参数传递。
 
@@ -63,7 +64,7 @@ ac -v --backend opencode --model luna-fast "检查当前项目"
 
 如果出现上下文串线，先检查是否错误继承了 `AC_SESSION_ID`，以及是否有两个进程同时使用同一个会话。`ac` 会对同一外层会话加锁，并固定其 backend、model、cwd 和 server。
 
-OpenCode 返回 401 时，确认当前终端已导出与 `opencode-web` 相同的 `OPENCODE_SERVER_PASSWORD`；用户名默认是 `opencode`，需要时用 `OPENCODE_SERVER_USERNAME` 覆盖。PM2 中的服务环境不会自动注入到另一个终端进程。
+OpenCode 返回 401 时，确认 `pass opencode/web/password` 与 `opencode-web` 一致，或临时用 `OPENCODE_SERVER_PASSWORD` 覆盖；用户名默认是 `opencode`，需要时用 `OPENCODE_SERVER_USERNAME` 覆盖。PM2 中的服务环境不会自动注入到另一个终端进程。
 
 ## 技术文档
 

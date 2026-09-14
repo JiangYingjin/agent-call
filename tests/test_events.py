@@ -1,6 +1,8 @@
 import unittest
+from unittest.mock import patch
 
 from agent_call.backends import _normalize_opencode_event
+from agent_call.credentials import read_credential
 from agent_call.events import format_event
 
 
@@ -39,6 +41,18 @@ class EventTests(unittest.TestCase):
 
     def test_text_events_do_not_pollute_verbose_stderr(self):
         self.assertEqual(format_event({"type": "text", "text": "final"}), [])
+
+    @patch("agent_call.credentials.subprocess.run")
+    def test_credential_prefers_environment(self, run):
+        with patch.dict("os.environ", {"TEST_AGENT_PASSWORD": "from-env"}, clear=False):
+            self.assertEqual(read_credential("test/entry", "TEST_AGENT_PASSWORD"), "from-env")
+        run.assert_not_called()
+
+    @patch("agent_call.credentials.subprocess.run")
+    def test_credential_reads_first_pass_line(self, run):
+        run.return_value.stdout = "from-pass\ncomment\n"
+        self.assertEqual(read_credential("test/entry", "TEST_AGENT_PASSWORD"), "from-pass")
+        run.assert_called_once()
 
 
 if __name__ == "__main__":
