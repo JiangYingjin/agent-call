@@ -13,8 +13,10 @@ class FakeBackend:
     def __init__(self, server_url, timeout=0):
         self.server_url = server_url
 
-    def run(self, prompt, *, backend_session_id, cwd, model):
+    def run(self, prompt, *, backend_session_id, cwd, model, on_event=None):
         self.calls.append((prompt, backend_session_id, cwd, model))
+        if on_event is not None:
+            on_event({"type": "step_start"})
         return BackendResult("ok:" + prompt, backend_session_id or "ses_fake")
 
 
@@ -61,3 +63,28 @@ class RuntimeTests(unittest.TestCase):
         call = runtime.Call(model="luna-fast", workspace="/tmp")
         self.assertEqual(call.model, "gateway/luna-fast")
         self.assertIsNone(call.last_log_path)
+
+    def test_runtime_forwards_event_callback(self):
+        FakeBackend.calls = []
+        old = runtime.BACKENDS.get("fake")
+        runtime.BACKENDS["fake"] = FakeBackend
+        try:
+            with TemporaryDirectory() as directory:
+                store = SessionStore(Path(directory) / "state.db")
+                events = []
+                runtime.run_agent(
+                    "one",
+                    session_id="event-task",
+                    backend="fake",
+                    model="luna-fast",
+                    cwd=directory,
+                    server_url="http://fake",
+                    store=store,
+                    on_event=events.append,
+                )
+        finally:
+            if old is None:
+                runtime.BACKENDS.pop("fake", None)
+            else:
+                runtime.BACKENDS["fake"] = old
+        self.assertEqual(events, [{"type": "step_start"}])

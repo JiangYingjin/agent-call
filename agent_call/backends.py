@@ -8,7 +8,7 @@ import os
 import subprocess
 import threading
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -23,6 +23,9 @@ class BackendResult:
     text: str
     backend_session_id: str
     events: list[dict[str, Any]] = field(default_factory=list)
+
+
+EventCallback = Callable[[dict[str, Any]], None]
 
 
 class KiloBackend:
@@ -41,6 +44,7 @@ class KiloBackend:
         backend_session_id: str | None,
         cwd: str,
         model: str,
+        on_event: EventCallback | None = None,
     ) -> BackendResult:
         if not backend_session_id:
             created = _post_json(
@@ -112,6 +116,7 @@ class KiloBackend:
                 except json.JSONDecodeError:
                     continue
                 events.append(event)
+                _emit(on_event, event)
                 session_id = _event_session_id(event) or session_id
                 text = _kilo_text(event)
                 if text:
@@ -151,6 +156,7 @@ class OpenCodeBackend:
         backend_session_id: str | None,
         cwd: str,
         model: str,
+        on_event: EventCallback | None = None,
     ) -> BackendResult:
         session_id = backend_session_id
         if not session_id:
@@ -167,11 +173,21 @@ class OpenCodeBackend:
         if "/" in model:
             provider_id, model_id = model.split("/", 1)
             payload["model"] = {"providerID": provider_id, "modelID": model_id}
-        response = self._request(
-            f"/session/{quote(session_id, safe='')}/message?directory={quote(cwd, safe='')}",
-            method="POST",
-            payload=payload,
-        )
+        event_stream = None
+        if on_event is not None:
+            event_stream = _OpenCodeEventStream(self, session_id, cwd, on_event)
+            event_stream.start()
+        try:
+            response = self._request(
+                f"/session/{quote(session_id, safe='')}/message?directory={quote(cwd, safe='')}",
+                method="POST",
+                payload=payload,
+            )
+            if event_stream is not None:
+                event_stream.wait_idle(timeout=2)
+        finally:
+            if event_stream is not None:
+                event_stream.close()
         info = response.get("info") or {}
         response_session_id = str(info.get("sessionID") or session_id)
         texts = [
@@ -179,10 +195,15 @@ class OpenCodeBackend:
             for part in response.get("parts", [])
             if isinstance(part, dict) and part.get("type") == "text" and part.get("text")
         ]
+        events = event_stream.events if event_stream and event_stream.events else [
+            {"type": part.get("type"), **part}
+            for part in response.get("parts", [])
+            if isinstance(part, dict)
+        ]
         return BackendResult(
             "".join(texts),
             response_session_id,
-            events=[{"type": part.get("type"), **part} for part in response.get("parts", []) if isinstance(part, dict)],
+            events=events,
         )
 
     def _request(self, path: str, *, method: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -207,6 +228,166 @@ class OpenCodeBackend:
         if not isinstance(value, dict):
             raise BackendError("OpenCode 返回的响应不是对象")
         return value
+
+    def _event_request(self, cwd: str) -> Request:
+        headers = self._auth_headers()
+        return Request(
+            self.server_url + "/event?directory=" + quote(cwd, safe=""),
+            headers=headers,
+            method="GET",
+        )
+
+    def _auth_headers(self) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if self.password:
+            token = base64.b64encode(f"{self.username}:{self.password}".encode()).decode()
+            headers["Authorization"] = f"Basic {token}"
+        return headers
+
+
+class _OpenCodeEventStream:
+    """在发送 message 的同时读取 OpenCode 的全局 SSE 事件。"""
+
+    def __init__(self, backend: OpenCodeBackend, session_id: str, cwd: str, callback: EventCallback):
+        self.backend = backend
+        self.session_id = session_id
+        self.cwd = cwd
+        self.callback = callback
+        self.events: list[dict[str, Any]] = []
+        self._ready = threading.Event()
+        self._idle = threading.Event()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._response = None
+        self._emitted_parts: dict[str, str] = {}
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._read, daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=5)
+
+    def wait_idle(self, timeout: float) -> None:
+        self._idle.wait(timeout=timeout)
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._response is not None:
+            try:
+                self._response.close()
+            except OSError:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+
+    def _read(self) -> None:
+        try:
+            with urlopen(self.backend._event_request(self.cwd), timeout=self.backend.timeout) as response:
+                self._response = response
+                self._ready.set()
+                while not self._stop.is_set():
+                    line = response.readline()
+                    if not line:
+                        break
+                    if not line.startswith(b"data:"):
+                        continue
+                    try:
+                        event = json.loads(line[5:].strip())
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    properties = event.get("properties") or {}
+                    if properties.get("sessionID") != self.session_id:
+                        continue
+                    normalized = _normalize_opencode_event(event, self._emitted_parts)
+                    if normalized is None:
+                        continue
+                    self.events.append(normalized)
+                    _emit(self.callback, normalized)
+                    if normalized.get("type") == "session_idle":
+                        self._idle.set()
+        except (OSError, URLError, AttributeError):
+            # 事件流只负责观测，不能阻断 message 主请求。
+            pass
+        finally:
+            self._ready.set()
+
+
+def _normalize_opencode_event(
+    event: dict[str, Any], emitted_parts: dict[str, str] | None = None
+) -> dict[str, Any] | None:
+    """将 OpenCode SSE 事件转换为 verbose 使用的最小事件结构。"""
+    event_type = event.get("type")
+    properties = event.get("properties") or {}
+    session_id = properties.get("sessionID")
+    if event_type == "message.part.delta":
+        field = properties.get("field")
+        delta = properties.get("delta")
+        if field != "reasoning" or not delta:
+            return None
+        part_id = str(properties.get("partID") or "")
+        delta_text = str(delta)
+        previous = (emitted_parts or {}).get(part_id, "")
+        if previous.endswith(delta_text):
+            return None
+        if emitted_parts is not None:
+            emitted_parts[part_id] = previous + delta_text
+        return {
+            "type": "reasoning_delta",
+            "sessionID": session_id,
+            "partID": part_id,
+            "text": delta_text,
+        }
+    if event_type == "message.part.updated":
+        part = properties.get("part") or {}
+        part_type = part.get("type")
+        if part_type == "reasoning":
+            text = str(part.get("text") or "")
+            if not text:
+                return None
+            part_id = str(part.get("id") or "")
+            previous = (emitted_parts or {}).get(part_id, "")
+            if text.startswith(previous):
+                visible = text[len(previous) :]
+            elif previous.startswith(text):
+                visible = ""
+            else:
+                visible = text
+            if emitted_parts is not None:
+                emitted_parts[part_id] = text
+            if not visible:
+                return None
+            return {"type": "reasoning", "sessionID": session_id, **_without_type(part), "text": visible}
+        if part_type == "tool":
+            return {"type": "tool_use", "sessionID": session_id, **_without_type(part)}
+        if part_type == "step-start":
+            return {"type": "step_start", "sessionID": session_id, **_without_type(part)}
+        if part_type == "step-finish":
+            return {"type": "step_finish", "sessionID": session_id, **_without_type(part)}
+        return None
+    if event_type == "session.status":
+        return {
+            "type": "session_status",
+            "sessionID": session_id,
+            "status": properties.get("status"),
+        }
+    if event_type == "session.idle":
+        return {"type": "session_idle", "sessionID": session_id}
+    return None
+
+
+def _without_type(value: dict[str, Any]) -> dict[str, Any]:
+    return {key: item for key, item in value.items() if key != "type"}
+
+
+def _emit(callback: EventCallback | None, event: dict[str, Any]) -> None:
+    if callback is None:
+        return
+    try:
+        callback(event)
+    except Exception:
+        # 观测输出失败不能改变 Agent 任务结果。
+        pass
 
 
 def _read_stderr(stream, parts: list[str]) -> None:

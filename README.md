@@ -32,6 +32,10 @@ ac -s ac_xxx "根据刚才的分析继续实施"
 
 # 选择 OpenCode 8036
 ac --backend opencode --model luna-fast "检查当前项目"
+
+# 查看 Agent 公开返回的 reasoning、工具调用和生命周期事件
+# 过程信息写 stderr，最终答案仍写 stdout
+ac -v --backend opencode --model luna-fast "检查当前项目"
 ```
 
 没有 `-s/--session` 且没有 `AC_SESSION_ID` 时，`ac` 自动创建新的外层会话。`-s` 优先于环境变量；二者同时存在但不一致时会报错。同一编排任务必须使用同一个 `AC_STATE_DB`，否则外层 ID 找不到原来的后端映射，会被当作新会话。
@@ -54,6 +58,8 @@ ac --backend opencode --model luna-fast "检查当前项目"
 ## 输出与故障排除
 
 默认模式将 Agent 文本写入 stdout，会话信息和错误写入 stderr。`--json` 输出单个 JSON 对象，适合 Flow 或其他脚本解析；错误时退出码非零，并包含外层会话 ID。
+
+`-v/--verbose` 会把后端实际返回的公开 reasoning 片段、工具调用、step 状态和结束信息格式化到 stderr；它不保证存在，也不代表模型未公开的隐藏思维链。stdout 仍只保留最终答案，因此可以安全地与管道组合。Kilo 从 JSONL 事件读取过程，OpenCode 通过带 `directory` 参数的全局 SSE `/event` 读取过程。
 
 如果出现上下文串线，先检查是否错误继承了 `AC_SESSION_ID`，以及是否有两个进程同时使用同一个会话。`ac` 会对同一外层会话加锁，并固定其 backend、model、cwd 和 server。
 

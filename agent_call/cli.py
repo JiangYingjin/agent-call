@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 
+from .events import format_event
 from .runtime import run_agent
 
 
@@ -21,6 +22,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cwd", help="Agent 工作目录，首次创建会话时绑定")
     parser.add_argument("--server", help="后端服务地址；会话首次创建时绑定")
     parser.add_argument("--timeout", type=float, default=0, help="执行超时秒数，0 表示不限制")
+    parser.add_argument("-v", "--verbose", action="store_true", help="将 reasoning、工具调用和进度输出到 stderr")
     parser.add_argument("--json", action="store_true", help="以单个 JSON 对象输出结果")
     return parser
 
@@ -44,6 +46,7 @@ def main(argv: list[str] | None = None) -> int:
             cwd=args.cwd,
             server_url=args.server,
             timeout=args.timeout,
+            on_event=_print_event if args.verbose else None,
         )
     except Exception as exc:
         print(f"ac: {exc}", file=sys.stderr)
@@ -70,6 +73,11 @@ def main(argv: list[str] | None = None) -> int:
         if not result.text.endswith("\n"):
             sys.stdout.write("\n")
     return 0
+
+
+def _print_event(event: dict) -> None:
+    for line in format_event(event):
+        print(line, file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":

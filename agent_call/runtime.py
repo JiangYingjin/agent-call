@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .backends import KiloBackend, OpenCodeBackend
+from .backends import EventCallback, KiloBackend, OpenCodeBackend
 from .observability import log_path_for_run_id, make_run_id
 from .store import SessionStore
 
@@ -51,6 +51,7 @@ def run_agent(
     server_url: str | None = None,
     timeout: float = 0,
     store: SessionStore | None = None,
+    on_event: EventCallback | None = None,
 ) -> AgentResult:
     store = store or SessionStore()
     conversation_id = _resolve_session_id(session_id)
@@ -94,11 +95,17 @@ def run_agent(
             if backend_impl is None:
                 raise ValueError(f"不支持的 Agent 后端：{record.backend}")
             backend_session_id = record.backend_session_id
-            result = backend_impl(record.server_url, timeout=timeout).run(
+            backend_runner = backend_impl(record.server_url, timeout=timeout)
+            run_kwargs = {
+                "backend_session_id": backend_session_id,
+                "cwd": record.cwd,
+                "model": record.model,
+            }
+            if on_event is not None:
+                run_kwargs["on_event"] = on_event
+            result = backend_runner.run(
                 prompt,
-                backend_session_id=backend_session_id,
-                cwd=record.cwd,
-                model=record.model,
+                **run_kwargs,
             )
         except Exception as exc:
             store.update(conversation_id, status="failed", last_error=str(exc))
