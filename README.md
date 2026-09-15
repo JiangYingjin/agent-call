@@ -16,7 +16,7 @@ uv tool install --editable ~/proj/agent-call
 ## 快速开始
 
 ```bash
-# 默认使用 Kilo；没有会话 ID 时创建新会话
+# 默认使用 OpenCode；没有会话 ID 时创建新会话
 ac "分析当前项目结构"
 
 # 显式继续一个 ac 外层会话
@@ -46,7 +46,7 @@ ac -v --backend opencode --model luna-fast "检查当前项目"
 |------|--------|------|
 | `AC_STATE_DB` | `~/.local/state/ac/state.db` | 外层会话映射数据库 |
 | `AC_SESSION_ID` | 空 | 默认使用的外层会话 ID |
-| `AC_BACKEND` | `kilo` | 默认后端 |
+| `AC_BACKEND` | `opencode` | 默认后端 |
 | `AC_MODEL` | `gateway/kilo` | 默认模型；`luna-fast` 会规范化为 `gateway/luna-fast` |
 | `AC_KILO_SERVER` | `http://127.0.0.1:8038` | Kilo 服务地址 |
 | `AC_OPENCODE_SERVER` | `http://127.0.0.1:8036` | OpenCode 服务地址 |
@@ -55,6 +55,9 @@ ac -v --backend opencode --model luna-fast "检查当前项目"
 | `OPENCODE_SERVER_PASSWORD` | `pass opencode/web/password` 或空 | OpenCode Basic auth 密码，环境变量优先 |
 
 认证信息只从环境变量或后端自身配置读取，不通过命令行参数传递。
+
+当前默认组合为 OpenCode 后端与 `gateway/kilo` 模型。需要调用 `luna-fast` 时显式使用
+`ac --model luna-fast ...`，或设置 `AC_MODEL=luna-fast`。
 
 ## 输出与故障排除
 

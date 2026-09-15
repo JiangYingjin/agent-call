@@ -14,7 +14,7 @@ from .backends import EventCallback, KiloBackend, OpenCodeBackend
 from .observability import log_path_for_run_id, make_run_id
 from .store import SessionStore
 
-DEFAULT_BACKEND = "kilo"
+DEFAULT_BACKEND = "opencode"
 DEFAULT_MODEL = "gateway/kilo"
 BACKENDS = {"kilo": KiloBackend, "opencode": OpenCodeBackend}
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
