@@ -34,8 +34,8 @@ ac -s ac_xxx "根据刚才的分析继续实施"
 # 选择 OpenCode 8036
 ac --backend opencode --model luna-fast "检查当前项目"
 
-# 选择 Codex app-server；省略 --cwd 时默认使用 ~/work
-ac --backend codex --model gpt-5.6-luna "检查当前项目"
+# 选择 Codex app-server；-b 是 --backend 的简写
+ac -b codex --model gpt-5.6-luna "检查当前项目"
 
 # 查看 Agent 公开返回的 reasoning、工具调用和生命周期事件
 # 过程信息写 stderr，最终答案仍写 stdout

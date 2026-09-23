@@ -17,7 +17,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("prompt", nargs="?", help="Agent 指令；省略时从 stdin 读取")
     parser.add_argument("-s", "--session", dest="session_id", help="ac 外层逻辑会话 ID")
-    parser.add_argument("--backend", choices=("kilo", "opencode", "codex"), help="Agent 后端")
+    parser.add_argument(
+        "-b",
+        "--backend",
+        choices=("kilo", "opencode", "codex"),
+        help="Agent 后端",
+    )
     parser.add_argument(
         "-m",
         "--model",
