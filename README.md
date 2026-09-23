@@ -1,6 +1,6 @@
 # agent-call / `ac`
 
-`ac` 是一个最小的有状态 Agent 调用原语：它把稳定的外层会话 ID 映射到 Kilo 或 OpenCode 的具体会话，并让同一会话可以跨进程连续执行。
+`ac` 是一个最小的有状态 Agent 调用原语：它把稳定的外层会话 ID 映射到 Kilo、OpenCode 或 Codex app-server 的具体会话，并让同一会话可以跨进程连续执行。
 
 ## 安装
 
@@ -12,6 +12,7 @@ uv tool install --editable ~/proj/agent-call
 
 - Kilo 后端：本机可执行 `kilo`，并连接 `kilo serve`（默认 `http://127.0.0.1:8038`）。
 - OpenCode 后端：本机 OpenCode Web/API 监听 8036，并设置 `OPENCODE_SERVER_PASSWORD`。
+- Codex 后端：本机已有 Codex app-server Unix 控制 socket；默认复用 `~/.codex/app-server-control/app-server-control.sock`，不启动第二个 app-server。
 
 ## 快速开始
 
@@ -33,6 +34,9 @@ ac -s ac_xxx "根据刚才的分析继续实施"
 # 选择 OpenCode 8036
 ac --backend opencode --model luna-fast "检查当前项目"
 
+# 选择 Codex app-server；省略 --cwd 时默认使用 ~/work
+ac --backend codex --model gpt-5.6-luna "检查当前项目"
+
 # 查看 Agent 公开返回的 reasoning、工具调用和生命周期事件
 # 过程信息写 stderr，最终答案仍写 stdout
 ac -v --backend opencode --model luna-fast "检查当前项目"
@@ -50,6 +54,11 @@ ac -v --backend opencode --model luna-fast "检查当前项目"
 | `AC_MODEL` | `gateway/kilo` | 默认模型；`luna-fast` 会规范化为 `gateway/luna-fast` |
 | `AC_KILO_SERVER` | `http://127.0.0.1:8038` | Kilo 服务地址 |
 | `AC_OPENCODE_SERVER` | `http://127.0.0.1:8036` | OpenCode 服务地址 |
+| `AC_CODEX_SERVER` | `unix://` | Codex app-server 地址；`unix://` 表示默认 Unix socket，也支持 `unix:///绝对路径`、`ws://`、`wss://` |
+| `AC_CODEX_MODEL` | `default` | Codex 默认模型；省略时交给 app-server 的配置决定 |
+| `AC_CODEX_CLIENT_NAME` | `agent-call` | app-server `initialize` 的客户端名 |
+| `AC_CODEX_APPROVAL_POLICY` | `never` | 新 Codex thread 的审批策略 |
+| `AC_CODEX_SANDBOX` | `workspace-write` | 新 Codex thread 的沙箱模式 |
 | `KILO_SERVER_PASSWORD` | 由 Kilo 读取 | 不由 `ac` 写入或打印 |
 | `OPENCODE_SERVER_USERNAME` | `pass opencode/web/username` 或 `opencode` | OpenCode Basic auth 用户名，环境变量优先 |
 | `OPENCODE_SERVER_PASSWORD` | `pass opencode/web/password` 或空 | OpenCode Basic auth 密码，环境变量优先 |
@@ -58,6 +67,8 @@ ac -v --backend opencode --model luna-fast "检查当前项目"
 
 当前默认组合为 OpenCode 后端与 `gateway/kilo` 模型。需要调用 `luna-fast` 时显式使用
 `ac --model luna-fast ...`，或设置 `AC_MODEL=luna-fast`。
+
+Codex 后端的会话默认工作目录是 `~/work`，并把 Codex 返回的 thread ID 写入同一份 SQLite 会话映射；因此后续 `ac -s ...` 会继续原 Codex thread。只要桌面端把该目录识别为 Work 项目，app-server 创建的 thread 会自动出现在该项目中。桌面端排序由其 sidebar 偏好控制，推荐设置 `projects=updated_at`；`ac` 本身不伪造或直接写桌面端私有状态。
 
 ## 输出与故障排除
 
@@ -74,3 +85,4 @@ OpenCode 返回 401 时，确认 `pass opencode/web/password` 与 `opencode-web`
 - [代码结构](docs/STRUCTURE.md)
 - [架构与设计决策](docs/ARCHITECTURE.md)
 - [命令参考](docs/COMMANDS.md)
+- [Codex app-server 后端与桌面 Work 项目集成](docs/CODEX.md)

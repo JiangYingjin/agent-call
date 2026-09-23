@@ -1,9 +1,11 @@
 [project]
 name = "agent-call"
 version = "0.1.0"
-description = "Minimal stateful Agent primitive for Kilo and OpenCode"
+description = "Minimal stateful Agent primitive for Kilo, OpenCode, and Codex app-server"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = [
+    "websocket-client>=1.8,<2",
+]
 
 [project.scripts]
 ac = "agent_call.cli:main"

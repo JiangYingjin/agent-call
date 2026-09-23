@@ -11,12 +11,14 @@ from pathlib import Path
 from typing import Any
 
 from .backends import EventCallback, KiloBackend, OpenCodeBackend
+from .codex_backend import CodexBackend
 from .observability import log_path_for_run_id, make_run_id
 from .store import SessionStore
 
 DEFAULT_BACKEND = "opencode"
 DEFAULT_MODEL = "gateway/kilo"
-BACKENDS = {"kilo": KiloBackend, "opencode": OpenCodeBackend}
+DEFAULT_CODEX_MODEL = "default"
+BACKENDS = {"kilo": KiloBackend, "opencode": OpenCodeBackend, "codex": CodexBackend}
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 
 
@@ -62,8 +64,15 @@ def run_agent(
         try:
             if record is None:
                 backend_name = backend or os.environ.get("AC_BACKEND", DEFAULT_BACKEND)
-                model_name = _normalize_model(model or os.environ.get("AC_MODEL", DEFAULT_MODEL))
-                cwd_name = _resolve_cwd(cwd, None)
+                model_name = _normalize_model(
+                    model
+                    or os.environ.get(
+                        "AC_CODEX_MODEL" if backend_name == "codex" else "AC_MODEL",
+                        DEFAULT_CODEX_MODEL if backend_name == "codex" else DEFAULT_MODEL,
+                    ),
+                    backend_name,
+                )
+                cwd_name = _resolve_cwd(cwd, None, backend_name)
                 server = _resolve_server(backend_name, server_url, None)
                 record = store.create(
                     conversation_id,
@@ -77,15 +86,15 @@ def run_agent(
                     raise ValueError(
                         f"会话已绑定 backend={record.backend}，不能改为 {backend}；请创建新会话"
                     )
-                if model and _normalize_model(model) != record.model:
+                if model and _normalize_model(model, record.backend) != record.model:
                     raise ValueError(
-                        f"会话已绑定 model={record.model}，不能改为 {_normalize_model(model)}；请创建新会话"
+                        f"会话已绑定 model={record.model}，不能改为 {_normalize_model(model, record.backend)}；请创建新会话"
                     )
-                if cwd and _resolve_cwd(cwd, None) != record.cwd:
+                if cwd and _resolve_cwd(cwd, None, record.backend) != record.cwd:
                     raise ValueError(
-                        f"会话已绑定 cwd={record.cwd}，不能改为 {_resolve_cwd(cwd, None)}；请创建新会话"
+                        f"会话已绑定 cwd={record.cwd}，不能改为 {_resolve_cwd(cwd, None, record.backend)}；请创建新会话"
                     )
-                if server_url and server_url.rstrip("/") != record.server_url:
+                if server_url and _normalize_server_value(server_url, record.backend) != record.server_url:
                     raise ValueError(
                         f"会话已绑定 server={record.server_url}，不能改为 {server_url}；请创建新会话"
                     )
@@ -145,8 +154,8 @@ class Agent:
         server_url: str = "",
         timeout: float = 0,
     ):
-        self.model = _normalize_model(model) if model else ""
         self.backend = backend
+        self.model = _normalize_model(model, backend) if model else ""
         self.cwd = cwd or workspace
         self.workspace = self.cwd
         self.session_id = session_id
@@ -199,24 +208,42 @@ def _resolve_session_id(explicit: str | None) -> str:
     return explicit or inherited or f"ac_{uuid.uuid4().hex[:24]}"
 
 
-def _resolve_cwd(requested: str | None, stored: str | None) -> str:
-    return str(Path(requested or stored or os.getcwd()).expanduser().resolve())
+def _resolve_cwd(requested: str | None, stored: str | None, backend: str | None = None) -> str:
+    if requested or stored:
+        return str(Path(requested or stored).expanduser().resolve())
+    default = Path.home() / "work" if backend == "codex" else Path.cwd()
+    return str(default.expanduser().resolve())
 
 
 def _resolve_server(backend: str, requested: str | None, stored: str | None) -> str:
     if requested:
-        return requested.rstrip("/")
+        return _normalize_server_value(requested, backend)
     if stored:
-        return stored.rstrip("/")
+        return _normalize_server_value(stored, backend)
+    if backend == "codex":
+        value = os.environ.get("AC_CODEX_SERVER", "unix://")
+        # `unix://` is the sentinel for Codex's default control socket. A
+        # generic trailing-slash normalization would turn it into `unix:`.
+        return value if value == "unix://" else value.rstrip("/")
     env_name = "AC_OPENCODE_SERVER" if backend == "opencode" else "AC_KILO_SERVER"
     default = "http://127.0.0.1:8036" if backend == "opencode" else "http://127.0.0.1:8038"
     return os.environ.get(env_name, default).rstrip("/")
 
 
-def _normalize_model(model: str | None) -> str:
+def _normalize_server_value(value: str, backend: str) -> str:
+    if backend == "codex" and value == "unix://":
+        return value
+    return value.rstrip("/")
+
+
+def _normalize_model(model: str | None, backend: str | None = None) -> str:
     value = (model or "").strip()
     if not value:
+        if backend == "codex":
+            return DEFAULT_CODEX_MODEL
         return DEFAULT_MODEL
+    if backend == "codex":
+        return value
     if value.startswith("kilo/"):
         value = value[len("kilo/") :]
     return value if "/" in value else f"gateway/{value}"

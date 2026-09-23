@@ -1,0 +1,332 @@
+"""Codex app-server 后端适配。
+
+默认通过 Codex 的 Unix-domain WebSocket 控制 socket 连接现有共享
+app-server。这里保留一个很薄的 JSON-RPC/WebSocket 客户端，避免启动第二个
+app-server；持久化 thread ID 由 runtime 写入 ac 的会话映射表。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+try:
+    import websocket
+except ImportError:  # pragma: no cover - exercised in an unprovisioned environment
+    websocket = None  # type: ignore[assignment]
+
+
+EventCallback = Callable[[dict[str, Any]], None]
+
+
+class CodexBackend:
+    """通过 app-server 协议执行一轮 Codex，并保留可恢复的 thread。"""
+
+    def __init__(self, server_url: str, timeout: float = 0):
+        self.server_url = server_url or "unix://"
+        self.timeout = timeout or 3600
+        self.client_name = os.environ.get("AC_CODEX_CLIENT_NAME", "agent-call")
+        self.approval_policy = os.environ.get("AC_CODEX_APPROVAL_POLICY", "never")
+        self.sandbox = os.environ.get("AC_CODEX_SANDBOX", "workspace-write")
+        self._request_id = 0
+        self._ws = None
+        self._events: list[dict[str, Any]] = []
+        self._text_by_item: dict[str, str] = {}
+        self._text_order: list[str] = []
+        self._terminal: dict[str, Any] | None = None
+
+    def run(
+        self,
+        prompt: str,
+        *,
+        backend_session_id: str | None,
+        cwd: str,
+        model: str,
+        on_event: EventCallback | None = None,
+    ):
+        from .backends import BackendError, BackendResult
+
+        if websocket is None:
+            raise BackendError(
+                "Codex 后端缺少 websocket-client；请重新安装 agent-call 依赖"
+            )
+        self._events = []
+        self._text_by_item = {}
+        self._text_order = []
+        self._terminal = None
+        try:
+            self._ws = self._connect()
+            self._request(
+                "initialize",
+                {
+                    "clientInfo": {
+                        "name": self.client_name,
+                        "title": "agent-call",
+                        "version": "0.1.0",
+                    }
+                },
+                on_event,
+            )
+            self._send({"method": "initialized", "params": {}})
+
+            session_id = backend_session_id
+            if session_id:
+                self._request(
+                    "thread/resume",
+                    {"threadId": session_id},
+                    on_event,
+                )
+            else:
+                params: dict[str, Any] = {
+                    "cwd": cwd,
+                    "approvalPolicy": self.approval_policy,
+                    "sandbox": self.sandbox,
+                    "sessionStartSource": "startup",
+                }
+                if model and model != "default":
+                    params["model"] = _codex_model(model, BackendError)
+                result = self._request("thread/start", params, on_event)
+                session_id = str((result.get("thread") or {}).get("id") or "")
+                if not session_id:
+                    raise BackendError("Codex thread/start 没有返回 thread.id")
+
+            turn_params: dict[str, Any] = {
+                "threadId": session_id,
+                "input": [{"type": "text", "text": prompt}],
+            }
+            if model and model != "default":
+                turn_params["model"] = _codex_model(model, BackendError)
+            turn_result = self._request("turn/start", turn_params, on_event)
+            turn_id = str((turn_result.get("turn") or {}).get("id") or "")
+            self._wait_for_terminal(on_event, session_id, turn_id)
+            terminal_turn = (self._terminal or {}).get("turn") or {}
+            status = terminal_turn.get("status")
+            if status and status != "completed":
+                raise BackendError(f"Codex turn 结束状态为 {status}")
+            text = "".join(self._text_by_item[item_id] for item_id in self._text_order)
+            if not text:
+                raise BackendError("Codex turn/completed 未收到 agentMessage 文本")
+            return BackendResult(text, session_id, events=self._events)
+        except BackendError:
+            raise
+        except Exception as exc:
+            raise BackendError(f"Codex app-server 调用失败：{exc}") from exc
+        finally:
+            self._close()
+
+    def _connect(self):
+        assert websocket is not None
+        if self.server_url == "unix://" or self.server_url.startswith("unix:///"):
+            path = _unix_socket_path(self.server_url)
+            raw_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            raw_socket.settimeout(min(self.timeout, 15))
+            try:
+                raw_socket.connect(path)
+                return websocket.create_connection(
+                    "ws://localhost",
+                    socket=raw_socket,
+                    timeout=min(self.timeout, 15),
+                    suppress_origin=True,
+                    http_no_proxy=["localhost"],
+                )
+            except Exception:
+                raw_socket.close()
+                raise
+        if self.server_url.startswith(("ws://", "wss://")):
+            return websocket.create_connection(
+                self.server_url,
+                timeout=min(self.timeout, 15),
+            )
+        raise ValueError(
+            "Codex server 必须是 unix://、unix:///绝对路径、ws:// 或 wss://"
+        )
+
+    def _request(
+        self,
+        method: str,
+        params: dict[str, Any],
+        on_event: EventCallback | None,
+    ) -> dict[str, Any]:
+        from .backends import BackendError
+
+        request_id = self._next_id()
+        self._send({"method": method, "id": request_id, "params": params})
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
+            message = self._receive(deadline)
+            if message.get("id") == request_id:
+                if message.get("error"):
+                    error = message["error"]
+                    detail = error.get("message") if isinstance(error, dict) else error
+                    raise BackendError(f"Codex {method} 错误：{detail}")
+                result = message.get("result")
+                return result if isinstance(result, dict) else {}
+            self._consume(message, on_event)
+        raise BackendError(f"Codex {method} 等待响应超时")
+
+    def _wait_for_terminal(
+        self,
+        on_event: EventCallback | None,
+        thread_id: str,
+        turn_id: str,
+    ) -> None:
+        from .backends import BackendError
+
+        deadline = time.monotonic() + self.timeout
+        while self._terminal is None and time.monotonic() < deadline:
+            message = self._receive(deadline)
+            if message.get("id") is not None:
+                if message.get("error"):
+                    raise BackendError(f"Codex 请求错误：{message['error']}")
+                continue
+            self._consume(message, on_event)
+        if self._terminal is None:
+            raise BackendError(
+                f"Codex turn/completed 等待超时：thread={thread_id} turn={turn_id}"
+            )
+
+    def _consume(self, message: dict[str, Any], on_event: EventCallback | None) -> None:
+        from .backends import BackendError
+
+        method = message.get("method")
+        params = message.get("params") or {}
+        if message.get("id") is not None and method:
+            self._send(
+                {
+                    "id": message["id"],
+                    "error": {
+                        "code": -32601,
+                        "message": "agent-call 不支持 server-initiated 请求",
+                    },
+                }
+            )
+            raise BackendError(f"Codex 要求未支持的 server 请求：{method}")
+        if not method:
+            return
+        if method == "item/agentMessage/delta":
+            item_id = str(params.get("itemId") or "")
+            delta = str(params.get("delta") or "")
+            if item_id and item_id not in self._text_by_item:
+                self._text_by_item[item_id] = ""
+                self._text_order.append(item_id)
+            if item_id:
+                self._text_by_item[item_id] += delta
+            self._emit(
+                on_event,
+                {
+                    "type": "text_delta",
+                    "threadId": params.get("threadId"),
+                    "turnId": params.get("turnId"),
+                    "itemId": item_id,
+                    "text": delta,
+                },
+            )
+            return
+        if method == "item/completed":
+            item = params.get("item") or {}
+            if item.get("type") == "agentMessage":
+                item_id = str(item.get("id") or "")
+                if item_id and item_id not in self._text_by_item:
+                    self._text_by_item[item_id] = str(item.get("text") or "")
+                    self._text_order.append(item_id)
+            elif item:
+                self._emit(
+                    on_event,
+                    {
+                        "type": "tool_use",
+                        "tool": item.get("type", "item"),
+                        "state": {"status": "completed"},
+                        "item": item,
+                    },
+                )
+            return
+        if method == "item/started":
+            item = params.get("item") or {}
+            if item:
+                self._emit(
+                    on_event,
+                    {
+                        "type": "tool_use",
+                        "tool": item.get("type", "item"),
+                        "state": {"status": "started"},
+                        "item": item,
+                    },
+                )
+            return
+        if method == "turn/completed":
+            self._terminal = params
+            self._emit(
+                on_event,
+                {
+                    "type": "step_finish",
+                    "reason": (params.get("turn") or {}).get("status", "completed"),
+                },
+            )
+            return
+        if method in ("thread/started", "turn/started"):
+            self._emit(on_event, {"type": "step_start"})
+
+    def _emit(self, callback: EventCallback | None, event: dict[str, Any]) -> None:
+        self._events.append(event)
+        if callback is None:
+            return
+        try:
+            callback(event)
+        except Exception:
+            pass
+
+    def _send(self, message: dict[str, Any]) -> None:
+        if self._ws is None:
+            raise RuntimeError("Codex WebSocket 尚未建立")
+        self._ws.send(json.dumps(message, ensure_ascii=False))
+
+    def _receive(self, deadline: float) -> dict[str, Any]:
+        if self._ws is None:
+            raise RuntimeError("Codex WebSocket 已关闭")
+        remaining = max(0.1, deadline - time.monotonic())
+        self._ws.settimeout(min(5.0, remaining))
+        try:
+            raw = self._ws.recv()
+        except Exception as exc:
+            if websocket is not None and isinstance(exc, websocket.WebSocketTimeoutException):
+                if time.monotonic() < deadline:
+                    return self._receive(deadline)
+            raise
+        if raw is None:
+            raise RuntimeError("Codex WebSocket 提前关闭")
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        value = json.loads(raw)
+        if not isinstance(value, dict):
+            raise ValueError("Codex app-server 返回的消息不是对象")
+        return value
+
+    def _next_id(self) -> int:
+        self._request_id += 1
+        return self._request_id
+
+    def _close(self) -> None:
+        if self._ws is None:
+            return
+        try:
+            self._ws.close()
+        finally:
+            self._ws = None
+
+
+def _unix_socket_path(server_url: str) -> str:
+    if server_url == "unix://":
+        return str(Path.home() / ".codex" / "app-server-control" / "app-server-control.sock")
+    return str(Path(server_url[len("unix://") :]).expanduser())
+
+
+def _codex_model(model: str, backend_error: type[RuntimeError]) -> str:
+    if model.startswith(("gateway/", "kilo/")):
+        raise backend_error(
+            f"Codex backend 不接受网关模型名 {model!r}；请传 Codex 模型名，或省略 --model 使用默认模型"
+        )
+    return model

@@ -17,8 +17,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("prompt", nargs="?", help="Agent 指令；省略时从 stdin 读取")
     parser.add_argument("-s", "--session", dest="session_id", help="ac 外层逻辑会话 ID")
-    parser.add_argument("--backend", choices=("kilo", "opencode"), help="Agent 后端")
-    parser.add_argument("-m", "--model", help="模型名，例如 luna-fast 或 gateway/luna-fast")
+    parser.add_argument("--backend", choices=("kilo", "opencode", "codex"), help="Agent 后端")
+    parser.add_argument(
+        "-m",
+        "--model",
+        help="模型名；Codex 后端省略时使用 app-server 默认模型",
+    )
     parser.add_argument("--cwd", help="Agent 工作目录，首次创建会话时绑定")
     parser.add_argument("--server", help="后端服务地址；会话首次创建时绑定")
     parser.add_argument("--timeout", type=float, default=0, help="执行超时秒数，0 表示不限制")

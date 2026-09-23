@@ -13,6 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+from .codex_backend import CodexBackend
 from .credentials import read_credential
 
 
