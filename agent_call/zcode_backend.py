@@ -1,0 +1,575 @@
+"""ZCode 后端：通过 core 的 v4 channel 协议操作真实 ZCode 会话。
+
+与 Kilo/OpenCode 的后端不同，ac 不启动第二个 ZCode agent：它连接
+``~/.zcode/server`` 常驻 core 的 ``/ws``（v4 SocketProtocol + channel RPC），
+在 ``zcode-agent`` channel 上调用 ``createSession`` / ``sendPrompt`` /
+``readSession``。会话由 core 创建并写入 tasks-index，因此 ZCode 桌面端
+任务列表会实时出现该会话，而不是只在数据库里留一条孤立的 session 行。
+
+协议细节（2026-11-25 对 ZCode 4.0.0 实测）：
+
+- WebSocket 二进制帧：13 字节头（type=1, id, ack, 长度大端）+ body。
+- body = VS Code channel 序列化：``serialize(header) + serialize(arg)``；
+  ``header = [100, id, channelName, method]``，``arg`` 是参数数组。
+- 响应：``[201, id] + result``、``[202, id] + error``、``[203, id] + error``。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+try:
+    import websocket
+except ImportError:  # pragma: no cover - exercised in an unprovisioned environment
+    websocket = None  # type: ignore[assignment]
+
+from .backends import BackendError, BackendResult, EventCallback
+
+CHANNEL = "zcode-agent"
+DEFAULT_SERVER_ROOT = "~/.zcode/server"
+DEFAULT_TASKS_INDEX = "~/.zcode/v2/tasks-index.sqlite"
+
+# VS Code channel 序列化类型标记。
+_T_UNDEFINED = 0
+_T_STRING = 1
+_T_BUFFER = 2
+_T_VS_BUFFER = 3
+_T_ARRAY = 4
+_T_OBJECT = 5
+_T_INT = 6
+
+# 请求/响应类型标记。
+_MSG_PROMISE = 100
+_MSG_PROMISE_SUCCESS = 201
+_MSG_PROMISE_ERROR = 202
+_MSG_PROMISE_ERROR_OBJ = 203
+
+_HEADER_SIZE = 13
+
+
+class ZCodeBackend:
+    """在 server 上触发 ZCode 会话，并让桌面端实时可见。"""
+
+    def __init__(self, server_url: str, timeout: float = 0):
+        self.server_url = server_url or "ws://"
+        self.timeout = timeout or 3600
+        self.mode = os.environ.get("AC_ZCODE_MODE", "build").strip() or "build"
+        self.server_root = Path(
+            os.environ.get("AC_ZCODE_SERVER_ROOT", DEFAULT_SERVER_ROOT)
+        ).expanduser()
+        self.tasks_index = Path(
+            os.environ.get("AC_ZCODE_TASKS_INDEX", DEFAULT_TASKS_INDEX)
+        ).expanduser()
+        self._ws: Any = None
+        self._next_id = 1
+        self._pending = b""
+
+    # ---- 公共入口 ----
+
+    def run(
+        self,
+        prompt: str,
+        *,
+        backend_session_id: str | None,
+        cwd: str,
+        model: str,
+        on_event: EventCallback | None = None,
+    ) -> BackendResult:
+        workspace = self._workspace(cwd)
+        self._connect()
+        try:
+            session_id = backend_session_id
+            base_count = 0
+            if not session_id:
+                session_id = self._create_session(workspace)
+            else:
+                base_count = len(self._read_messages(workspace, session_id))
+            self._send_prompt(workspace, session_id, prompt, model)
+            text, events = self._wait_for_turn(workspace, session_id, base_count, on_event)
+        finally:
+            self._close()
+        return BackendResult(text, session_id, events=events)
+
+    # ---- core 协议 ----
+
+    def _connect(self) -> None:
+        if websocket is None:
+            raise BackendError("缺少 websocket-client；请安装 agent-call 依赖")
+        url, token = self._resolve_endpoint()
+        headers = [f"Authorization: Bearer {token}"] if token else []
+        try:
+            self._ws = websocket.create_connection(url, header=headers, timeout=30)
+        except OSError as exc:
+            raise BackendError(f"无法连接 ZCode core（{url}）：{exc}") from exc
+
+    def _close(self) -> None:
+        if self._ws is not None:
+            try:
+                self._ws.close()
+            except OSError:
+                pass
+            self._ws = None
+
+    def _resolve_endpoint(self) -> tuple[str, str]:
+        if self.server_url not in ("ws://", "wss://") and self.server_url.startswith(
+            ("ws://", "wss://")
+        ):
+            url = self.server_url
+        else:
+            status_file = self.server_root / "run" / "status.json"
+            try:
+                status = json.loads(status_file.read_text(encoding="utf-8"))
+                host = str(status.get("host") or "127.0.0.1")
+                port = int(status.get("port") or 0)
+            except (OSError, ValueError, TypeError) as exc:
+                raise BackendError(
+                    f"无法读取 ZCode core 状态（{status_file}）：{exc}"
+                ) from exc
+            if not port:
+                raise BackendError("ZCode core 状态里没有监听端口")
+            url = f"ws://{host}:{port}/ws"
+        token = os.environ.get("AC_ZCODE_TOKEN", "").strip()
+        if not token:
+            token_file = Path(
+                os.environ.get(
+                    "AC_ZCODE_TOKEN_FILE", str(self.server_root / "run" / "ingress-token")
+                )
+            ).expanduser()
+            try:
+                token = token_file.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                raise BackendError(f"无法读取 ZCode ingress token：{exc}") from exc
+        return url, token
+
+    def _call(
+        self, method: str, params: Any = None, *, timeout: float | None = None
+    ) -> Any:
+        if self._ws is None:
+            raise BackendError("ZCode core 连接尚未建立")
+        request_id = self._next_id
+        self._next_id += 1
+        body = _serialize([_MSG_PROMISE, request_id, CHANNEL, method]) + _serialize(
+            params if params is not None else []
+        )
+        frame = bytearray(_HEADER_SIZE + len(body))
+        frame[0] = 1
+        frame[1:5] = (0).to_bytes(4, "big")
+        frame[5:9] = (0).to_bytes(4, "big")
+        frame[9:13] = len(body).to_bytes(4, "big")
+        frame[_HEADER_SIZE:] = body
+        try:
+            self._ws.send_binary(bytes(frame))
+        except (OSError, AttributeError) as exc:
+            raise BackendError(f"向 ZCode core 发送请求失败：{exc}") from exc
+
+        deadline = time.time() + (timeout if timeout is not None else self.timeout)
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise BackendError(f"ZCode 请求超时（{method}）")
+            try:
+                self._ws.settimeout(max(1.0, min(60.0, remaining)))
+                chunk = self._ws.recv()
+            except (OSError, AttributeError) as exc:
+                raise BackendError(f"读取 ZCode core 响应失败：{exc}") from exc
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8")
+            self._pending += chunk
+            for header, data in self._drain_frames():
+                kind = header[0]
+                if kind == _MSG_PROMISE_SUCCESS and header[1] == request_id:
+                    return data
+                if kind in (_MSG_PROMISE_ERROR, _MSG_PROMISE_ERROR_OBJ) and header[1] == request_id:
+                    raise BackendError(f"ZCode {method} 失败：{_error_text(data)}")
+
+    def _drain_frames(self) -> list[tuple[list[Any], Any]]:
+        frames: list[tuple[list[Any], Any]] = []
+        while len(self._pending) >= _HEADER_SIZE:
+            length = int.from_bytes(self._pending[9:13], "big")
+            if len(self._pending) < _HEADER_SIZE + length:
+                break
+            frame_type = self._pending[0]
+            body = self._pending[_HEADER_SIZE : _HEADER_SIZE + length]
+            self._pending = self._pending[_HEADER_SIZE + length :]
+            if frame_type != 1 or not body:
+                continue
+            try:
+                header, data = _deserialize_pair(body)
+            except ValueError:
+                continue
+            if isinstance(header, list) and header:
+                frames.append((header, data))
+        return frames
+
+    # ---- zcode-agent 方法 ----
+
+    def _create_session(self, workspace: dict[str, Any]) -> str:
+        params: dict[str, Any] = dict(workspace)
+        params["persistence"] = "immediate"
+        params["mode"] = self.mode
+        project_id = self._project_id(workspace)
+        if project_id:
+            params["projectId"] = project_id
+        elif workspace.get("workspaceIdentity"):
+            raise BackendError(
+                "remote workspace 需要 ZCode 项目：请先在桌面端打开该工作区，"
+                "或设置 AC_ZCODE_PROJECT_ID"
+            )
+        snapshot = self._call("createSession", [params])
+        session_id = _session_id(snapshot)
+        if not session_id:
+            raise BackendError("ZCode 创建会话后没有返回 sessionId")
+        return session_id
+
+    def _send_prompt(
+        self,
+        workspace: dict[str, Any],
+        session_id: str,
+        prompt: str,
+        model: str,
+    ) -> None:
+        params: dict[str, Any] = dict(workspace)
+        params["sessionId"] = session_id
+        params["content"] = prompt
+        selection = _model_selection(model)
+        if selection:
+            params["modelSelection"] = selection
+        result = self._call("sendPrompt", [params])
+        if isinstance(result, dict) and result.get("accepted") is False:
+            raise BackendError(f"ZCode 拒绝该输入：{_error_text(result)}")
+
+    def _read_snapshot(self, workspace: dict[str, Any], session_id: str) -> dict[str, Any]:
+        params: dict[str, Any] = dict(workspace)
+        params["sessionId"] = session_id
+        params["messageLimit"] = 500
+        snapshot = self._call("readSession", [params])
+        return snapshot if isinstance(snapshot, dict) else {}
+
+    def _read_messages(self, workspace: dict[str, Any], session_id: str) -> list[dict[str, Any]]:
+        messages = self._read_snapshot(workspace, session_id).get("messages") or []
+        return [message for message in messages if isinstance(message, dict)]
+
+    def _wait_for_turn(
+        self,
+        workspace: dict[str, Any],
+        session_id: str,
+        base_count: int,
+        on_event: EventCallback | None,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        events: list[dict[str, Any]] = []
+        emitted: dict[str, str] = {}
+        seen_tools: set[str] = set()
+        last_status: str | None = None
+        stable = 0
+        deadline = time.time() + self.timeout
+        while True:
+            snapshot = self._read_snapshot(workspace, session_id)
+            messages = [
+                message for message in (snapshot.get("messages") or []) if isinstance(message, dict)
+            ]
+            projection = snapshot.get("projection") or {}
+            status = str(projection.get("status") or "")
+            if status and status != last_status:
+                last_status = status
+                _record(events, on_event, {"type": "session_status", "status": status})
+
+            for event in _message_events(messages, emitted, seen_tools):
+                _record(events, on_event, event)
+
+            assistant_texts = [
+                _message_text(message)
+                for message in messages[base_count:]
+                if _message_role(message) == "assistant" and _message_text(message)
+            ]
+            if status in ("idle", "completed", "error") and assistant_texts:
+                stable += 1
+                if stable >= 2 or status in ("completed", "error"):
+                    _record(events, on_event, {"type": "session_idle"})
+                    text = assistant_texts[-1]
+                    if status == "error":
+                        raise BackendError(f"ZCode 会话执行失败：{text[:500]}")
+                    return text, events
+            else:
+                stable = 0
+
+            if time.time() >= deadline:
+                raise BackendError(f"ZCode 会话执行超时（{session_id}）")
+            time.sleep(0.8)
+
+    # ---- 工作区与项目解析 ----
+
+    def _workspace(self, cwd: str) -> dict[str, Any]:
+        path = str(Path(cwd).expanduser().resolve())
+        identity = os.environ.get("AC_ZCODE_WORKSPACE_IDENTITY", "").strip()
+        if not identity:
+            identity = self._lookup_identity(path)
+        workspace: dict[str, Any] = {"workspacePath": path, "workspaceKey": identity or path}
+        if identity:
+            workspace["workspaceIdentity"] = identity
+        return workspace
+
+    def _lookup_identity(self, path: str) -> str:
+        """从桌面端索引里找该目录的 remote workspace key（决定桌面端可见性）。"""
+        if not self.tasks_index.exists():
+            return ""
+        queries = (
+            "SELECT canonical_key FROM workspace_alias WHERE path = ?",
+            "SELECT workspace_identity FROM tasks "
+            "WHERE workspace_path = ? AND workspace_identity IS NOT NULL LIMIT 1",
+        )
+        try:
+            connection = sqlite3.connect(
+                f"file:{self.tasks_index}?mode=ro", uri=True, timeout=5
+            )
+        except sqlite3.Error:
+            return ""
+        try:
+            for query in queries:
+                try:
+                    row = connection.execute(query, (path,)).fetchone()
+                except sqlite3.Error:
+                    continue
+                if row and row[0]:
+                    return str(row[0])
+        finally:
+            connection.close()
+        return ""
+
+    def _project_id(self, workspace: dict[str, Any]) -> str:
+        explicit = os.environ.get("AC_ZCODE_PROJECT_ID", "").strip()
+        if explicit:
+            return explicit
+        if not workspace.get("workspaceIdentity"):
+            return ""
+        if not self.tasks_index.exists():
+            return ""
+        try:
+            connection = sqlite3.connect(
+                f"file:{self.tasks_index}?mode=ro", uri=True, timeout=5
+            )
+        except sqlite3.Error:
+            return ""
+        try:
+            row = connection.execute(
+                "SELECT p.project_id FROM projects p "
+                "JOIN project_roots r ON r.project_id = p.project_id "
+                "WHERE r.root_path = ? AND p.deleted = 0 "
+                "ORDER BY p.updated_at DESC LIMIT 1",
+                (workspace["workspacePath"],),
+            ).fetchone()
+        except sqlite3.Error:
+            return ""
+        finally:
+            connection.close()
+        return str(row[0]) if row else ""
+
+
+# ---- 协议编解码 ----
+
+
+def _varint(value: int) -> bytes:
+    if value == 0:
+        return b"\x00"
+    out = bytearray()
+    while value:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            byte |= 0x80
+        out.append(byte)
+    return bytes(out)
+
+
+def _serialize(value: Any) -> bytes:
+    if value is None:
+        return bytes([_T_UNDEFINED])
+    if isinstance(value, str):
+        data = value.encode("utf-8")
+        return bytes([_T_STRING]) + _varint(len(data)) + data
+    if isinstance(value, (bytes, bytearray)):
+        return bytes([_T_BUFFER]) + _varint(len(value)) + bytes(value)
+    if isinstance(value, (list, tuple)):
+        parts = [bytes([_T_ARRAY]), _varint(len(value))]
+        parts.extend(_serialize(item) for item in value)
+        return b"".join(parts)
+    if isinstance(value, bool):
+        # VS Code 的 serialize 只把整数走 Int 分支，布尔按 JSON 对象编码。
+        data = (b"true" if value else b"false")
+        return bytes([_T_OBJECT]) + _varint(len(data)) + data
+    if isinstance(value, int):
+        return bytes([_T_INT]) + _varint(value)
+    data = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return bytes([_T_OBJECT]) + _varint(len(data)) + data
+
+
+def _deserialize_pair(body: bytes) -> tuple[Any, Any]:
+    reader = _Reader(body)
+    header = reader.read()
+    data = reader.read() if reader.remaining else None
+    return header, data
+
+
+class _Reader:
+    def __init__(self, data: bytes):
+        self.data = data
+        self.offset = 0
+
+    @property
+    def remaining(self) -> int:
+        return len(self.data) - self.offset
+
+    def _varint(self) -> int:
+        result = 0
+        shift = 0
+        while True:
+            if self.offset >= len(self.data):
+                raise ValueError("unexpected end of frame")
+            byte = self.data[self.offset]
+            self.offset += 1
+            result |= (byte & 0x7F) << shift
+            if not byte & 0x80:
+                return result
+            shift += 7
+
+    def _take(self, length: int) -> bytes:
+        end = self.offset + length
+        if end > len(self.data):
+            raise ValueError("unexpected end of frame")
+        chunk = self.data[self.offset : end]
+        self.offset = end
+        return chunk
+
+    def read(self) -> Any:
+        marker = self._take(1)[0]
+        if marker == _T_UNDEFINED:
+            return None
+        if marker == _T_STRING:
+            return self._take(self._varint()).decode("utf-8", errors="replace")
+        if marker in (_T_BUFFER, _T_VS_BUFFER):
+            return self._take(self._varint())
+        if marker == _T_ARRAY:
+            length = self._varint()
+            return [self.read() for _ in range(length)]
+        if marker == _T_OBJECT:
+            return json.loads(self._take(self._varint()).decode("utf-8", errors="replace"))
+        if marker == _T_INT:
+            return self._varint()
+        raise ValueError(f"unknown serialization marker {marker}")
+
+
+# ---- 事件与文本提取 ----
+
+
+def _record(
+    events: list[dict[str, Any]], on_event: EventCallback | None, event: dict[str, Any]
+) -> None:
+    events.append(event)
+    if on_event is None:
+        return
+    try:
+        on_event(event)
+    except Exception:
+        # 观测输出失败不能改变 Agent 任务结果。
+        pass
+
+
+def _message_events(
+    messages: list[dict[str, Any]],
+    emitted: dict[str, str],
+    seen_tools: set[str],
+) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    for message in messages:
+        if _message_role(message) != "assistant":
+            continue
+        for part in message.get("parts") or []:
+            if not isinstance(part, dict):
+                continue
+            part_type = part.get("type")
+            part_id = str(part.get("partId") or part.get("id") or "")
+            if part_type == "reasoning":
+                full = str(part.get("text") or "")
+                delta = _delta_for(part_id, full, emitted)
+                if delta:
+                    events.append({"type": "reasoning_delta", "text": delta})
+            elif part_type == "tool":
+                key = str(part.get("callID") or part_id)
+                if key in seen_tools:
+                    continue
+                seen_tools.add(key)
+                events.append({"type": "tool_use", "part": part})
+            elif part_type == "step-finish":
+                events.append({"type": "step_finish", "part": part})
+    return events
+
+
+def _delta_for(part_id: str, full: str, emitted: dict[str, str]) -> str:
+    previous = emitted.get(part_id, "")
+    if full.startswith(previous):
+        delta = full[len(previous) :]
+    elif previous.startswith(full):
+        delta = ""
+    else:
+        delta = full
+    emitted[part_id] = full
+    return delta
+
+
+def _message_role(message: dict[str, Any]) -> str:
+    info = message.get("info")
+    if isinstance(info, dict) and info.get("role"):
+        return str(info["role"])
+    return str(message.get("role") or "")
+
+
+def _message_text(message: dict[str, Any]) -> str:
+    texts = [
+        str(part.get("text") or "")
+        for part in message.get("parts") or []
+        if isinstance(part, dict) and part.get("type") == "text"
+    ]
+    return "".join(texts).strip()
+
+
+def _session_id(snapshot: Any) -> str:
+    if not isinstance(snapshot, dict):
+        return ""
+    session = snapshot.get("session") or {}
+    if isinstance(session, dict):
+        value = session.get("sessionId")
+        if value:
+            return str(value)
+    value = snapshot.get("sessionId")
+    return str(value) if value else ""
+
+
+def _model_selection(model: str) -> dict[str, Any] | None:
+    """把 ``provider/model`` 或纯模型名转换为 ZCode 的 modelSelection。"""
+    value = (model or "").strip()
+    if not value:
+        return None
+    provider = os.environ.get("AC_ZCODE_PROVIDER", "").strip()
+    if "/" in value:
+        provider_id, model_id = value.split("/", 1)
+        if provider_id and model_id:
+            return {"providerId": provider_id, "modelId": model_id}
+    if provider:
+        return {"providerId": provider, "modelId": value}
+    return None
+
+
+def _error_text(payload: Any) -> str:
+    if isinstance(payload, dict):
+        for key in ("message", "error", "reason", "name"):
+            value = payload.get(key)
+            if value:
+                if isinstance(value, dict):
+                    return _error_text(value)
+                return str(value)[:500]
+        return json.dumps(payload, ensure_ascii=False)[:500]
+    return str(payload)[:500]

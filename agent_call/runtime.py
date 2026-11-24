@@ -14,11 +14,18 @@ from .backends import EventCallback, KiloBackend, OpenCodeBackend
 from .codex_backend import CodexBackend
 from .observability import log_path_for_run_id, make_run_id
 from .store import SessionStore
+from .zcode_backend import ZCodeBackend
 
 DEFAULT_BACKEND = "opencode"
 DEFAULT_MODEL = "gateway/kilo"
 DEFAULT_CODEX_MODEL = "default"
-BACKENDS = {"kilo": KiloBackend, "opencode": OpenCodeBackend, "codex": CodexBackend}
+DEFAULT_ZCODE_MODEL = ""
+BACKENDS = {
+    "kilo": KiloBackend,
+    "opencode": OpenCodeBackend,
+    "codex": CodexBackend,
+    "zcode": ZCodeBackend,
+}
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 
 
@@ -65,11 +72,7 @@ def run_agent(
             if record is None:
                 backend_name = backend or os.environ.get("AC_BACKEND", DEFAULT_BACKEND)
                 model_name = _normalize_model(
-                    model
-                    or os.environ.get(
-                        "AC_CODEX_MODEL" if backend_name == "codex" else "AC_MODEL",
-                        DEFAULT_CODEX_MODEL if backend_name == "codex" else DEFAULT_MODEL,
-                    ),
+                    model or _default_model(backend_name),
                     backend_name,
                 )
                 cwd_name = _resolve_cwd(cwd, None, backend_name)
@@ -225,6 +228,10 @@ def _resolve_server(backend: str, requested: str | None, stored: str | None) -> 
         # `unix://` is the sentinel for Codex's default control socket. A
         # generic trailing-slash normalization would turn it into `unix:`.
         return value if value == "unix://" else value.rstrip("/")
+    if backend == "zcode":
+        # `ws://` 是哨兵：从 ~/.zcode/server/run/status.json 自动探测 core 端口。
+        value = os.environ.get("AC_ZCODE_SERVER", "ws://")
+        return value if value == "ws://" else value.rstrip("/")
     env_name = "AC_OPENCODE_SERVER" if backend == "opencode" else "AC_KILO_SERVER"
     default = "http://127.0.0.1:8036" if backend == "opencode" else "http://127.0.0.1:8038"
     return os.environ.get(env_name, default).rstrip("/")
@@ -233,11 +240,24 @@ def _resolve_server(backend: str, requested: str | None, stored: str | None) -> 
 def _normalize_server_value(value: str, backend: str) -> str:
     if backend == "codex" and value == "unix://":
         return value
+    if backend == "zcode" and value == "ws://":
+        return value
     return value.rstrip("/")
+
+
+def _default_model(backend: str) -> str:
+    if backend == "codex":
+        return os.environ.get("AC_CODEX_MODEL", DEFAULT_CODEX_MODEL)
+    if backend == "zcode":
+        # 空值表示沿用 ZCode 工作区/会话的当前模型，由 core 决定。
+        return os.environ.get("AC_ZCODE_MODEL", DEFAULT_ZCODE_MODEL)
+    return os.environ.get("AC_MODEL", DEFAULT_MODEL)
 
 
 def _normalize_model(model: str | None, backend: str | None = None) -> str:
     value = (model or "").strip()
+    if backend == "zcode":
+        return value
     if not value:
         if backend == "codex":
             return DEFAULT_CODEX_MODEL

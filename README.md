@@ -1,6 +1,6 @@
 # agent-call / `ac`
 
-`ac` 是一个最小的有状态 Agent 调用原语：它把稳定的外层会话 ID 映射到 Kilo、OpenCode 或 Codex app-server 的具体会话，并让同一会话可以跨进程连续执行。
+`ac` 是一个最小的有状态 Agent 调用原语：它把稳定的外层会话 ID 映射到 Kilo、OpenCode、Codex app-server 或 ZCode core 的具体会话，并让同一会话可以跨进程连续执行。
 
 ## 安装
 
@@ -13,6 +13,7 @@ uv tool install --editable ~/proj/agent-call
 - Kilo 后端：本机可执行 `kilo`，并连接 `kilo serve`（默认 `http://127.0.0.1:8038`）。
 - OpenCode 后端：本机 OpenCode Web/API 监听 8036，并设置 `OPENCODE_SERVER_PASSWORD`。
 - Codex 后端：本机已有 Codex app-server Unix 控制 socket；默认复用 `~/.codex/app-server-control/app-server-control.sock`，不启动第二个 app-server。
+- ZCode 后端：本机 `~/.zcode/server` 的 core 正在运行（桌面端连接过就会拉起）；`ac` 读取 `run/status.json` 与 `run/ingress-token`，通过 core 的 `/ws` 触发会话。
 
 ## 快速开始
 
@@ -37,6 +38,9 @@ ac --backend opencode --model luna-fast "检查当前项目"
 # 选择 Codex app-server；-b 是 --backend 的简写
 ac -b codex --model gpt-5.6-luna "检查当前项目"
 
+# 选择 ZCode core：会话由 core 创建，ZCode 桌面端任务列表实时出现
+ac -b zcode --cwd /root/.cursor "梳理这个项目的状态"
+
 # 查看 Agent 公开返回的 reasoning、工具调用和生命周期事件
 # 过程信息写 stderr，最终答案仍写 stdout
 ac -v --backend opencode --model luna-fast "检查当前项目"
@@ -59,6 +63,13 @@ ac -v --backend opencode --model luna-fast "检查当前项目"
 | `AC_CODEX_CLIENT_NAME` | `agent-call` | app-server `initialize` 的客户端名 |
 | `AC_CODEX_APPROVAL_POLICY` | `never` | 新 Codex thread 的审批策略 |
 | `AC_CODEX_SANDBOX` | `workspace-write` | 新 Codex thread 的沙箱模式 |
+| `AC_ZCODE_SERVER` | `ws://` | ZCode core 地址；`ws://` 表示从 `~/.zcode/server/run/status.json` 自动探测端口 |
+| `AC_ZCODE_SERVER_ROOT` | `~/.zcode/server` | ZCode core 数据目录（读取 status 与 ingress token） |
+| `AC_ZCODE_TOKEN` / `AC_ZCODE_TOKEN_FILE` | `run/ingress-token` | core 的 Bearer token |
+| `AC_ZCODE_WORKSPACE_IDENTITY` | 自动查 `tasks-index.sqlite` | 会话的 remote workspace key；决定桌面端是否可见 |
+| `AC_ZCODE_PROJECT_ID` | 自动查 `tasks-index.sqlite` | remote 项目 id；桌面端已在项目里打开过该目录时自动解析 |
+| `AC_ZCODE_MODE` | `build` | 新会话权限模式：`build` / `guarded` / `yolo` |
+| `AC_ZCODE_PROVIDER` | 空 | `-m` 只给模型名时使用的 providerId |
 | `KILO_SERVER_PASSWORD` | 由 Kilo 读取 | 不由 `ac` 写入或打印 |
 | `OPENCODE_SERVER_USERNAME` | `pass opencode/web/username` 或 `opencode` | OpenCode Basic auth 用户名，环境变量优先 |
 | `OPENCODE_SERVER_PASSWORD` | `pass opencode/web/password` 或空 | OpenCode Basic auth 密码，环境变量优先 |
@@ -69,6 +80,8 @@ ac -v --backend opencode --model luna-fast "检查当前项目"
 `ac --model luna-fast ...`，或设置 `AC_MODEL=luna-fast`。
 
 Codex 后端的会话默认工作目录是 `~/work`，并把 Codex 返回的 thread ID 写入同一份 SQLite 会话映射；因此后续 `ac -s ...` 会继续原 Codex thread。只要桌面端把该目录识别为 Work 项目，app-server 创建的 thread 会自动出现在该项目中。桌面端排序由其 sidebar 偏好控制，推荐设置 `projects=updated_at`；`ac` 本身不伪造或直接写桌面端私有状态。
+
+ZCode 后端不自己启动 agent，而是复用 core 的 `zcode-agent` channel 创建会话并发送消息；会话由 core 写入 `tasks-index`，因此**ZCode 桌面端的任务列表会实时出现该会话**（实测 4.0.0）。要让会话落在桌面端已有项目里，`--cwd` 需要指向该项目目录（例如 server 上的 `/root/.cursor`）；`ac` 会从 `tasks-index.sqlite` 自动解析该目录的 remote workspace identity 与 project id。
 
 ## 输出与故障排除
 
@@ -86,3 +99,4 @@ OpenCode 返回 401 时，确认 `pass opencode/web/password` 与 `opencode-web`
 - [架构与设计决策](docs/ARCHITECTURE.md)
 - [命令参考](docs/COMMANDS.md)
 - [Codex app-server 后端与桌面 Work 项目集成](docs/CODEX.md)
+- [ZCode core channel 后端与桌面可见性](docs/ZCODE.md)

@@ -20,7 +20,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-b",
         "--backend",
-        choices=("kilo", "opencode", "codex"),
+        choices=("kilo", "opencode", "codex", "zcode"),
         help="Agent 后端",
     )
     parser.add_argument(
