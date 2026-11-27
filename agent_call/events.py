@@ -35,6 +35,8 @@ def format_event(event: dict[str, Any]) -> list[str]:
         return [f"[agent] step finished reason={reason}{suffix}"]
     if event_type == "session_status":
         return [f"[agent] status={event.get('status') or '?'}"]
+    if event_type == "error":
+        return [f"[agent] error={event.get('message') or '?'}"]
     if event_type == "session_idle":
         return ["[agent] idle"]
     if event_type == "agent_exit":

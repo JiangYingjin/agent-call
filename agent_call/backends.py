@@ -18,7 +18,11 @@ from .credentials import read_credential
 
 
 class BackendError(RuntimeError):
-    """后端调用失败。"""
+    """后端调用失败；可携带已创建的 backend session，便于失败后继续。"""
+
+    def __init__(self, message: str, *, backend_session_id: str | None = None):
+        super().__init__(message)
+        self.backend_session_id = backend_session_id
 
 
 @dataclass(frozen=True)
@@ -272,7 +276,7 @@ class OpenCodeBackend:
                 self._request(
                     f"/api/session/{quote(session_id, safe='')}/model",
                     method="POST",
-                    payload=model_ref,
+                    payload={"model": model_ref},
                 )
             except BackendError:
                 # 模型切换失败不阻断执行，沿用会话原模型。
@@ -283,25 +287,48 @@ class OpenCodeBackend:
             event_stream = _OpenCodeV2EventStream(self, session_id, on_event)
             event_stream.start()
         try:
-            sent = self._request(
-                f"/api/session/{quote(session_id, safe='')}/prompt",
-                method="POST",
-                payload={"text": prompt},
-            )
-            self._request_empty(
-                f"/api/experimental/session/{quote(session_id, safe='')}/wait",
-                method="POST",
-            )
+            try:
+                sent = self._request(
+                    f"/api/session/{quote(session_id, safe='')}/prompt",
+                    method="POST",
+                    payload={"text": prompt},
+                )
+            except BackendError as exc:
+                if exc.backend_session_id is None:
+                    exc.backend_session_id = session_id
+                raise
+            try:
+                self._request_empty(
+                    f"/api/experimental/session/{quote(session_id, safe='')}/wait",
+                    method="POST",
+                )
+            except BackendError as exc:
+                if exc.backend_session_id is None:
+                    exc.backend_session_id = session_id
+                # 等待失败（含超时）时尝试中断服务端执行，避免后台继续跑。
+                try:
+                    self._request_empty(
+                        f"/api/session/{quote(session_id, safe='')}/interrupt",
+                        method="POST",
+                    )
+                except BackendError:
+                    pass
+                raise
             if event_stream is not None:
                 event_stream.wait_idle(timeout=2)
         finally:
             if event_stream is not None:
                 event_stream.close()
 
-        messages = self._get_json(
-            f"/api/session/{quote(session_id, safe='')}/message"
-            "?type=assistant&order=desc&limit=20"
-        )
+        try:
+            messages = self._get_json(
+                f"/api/session/{quote(session_id, safe='')}/message"
+                "?type=assistant&order=desc&limit=20"
+            )
+        except BackendError as exc:
+            if exc.backend_session_id is None:
+                exc.backend_session_id = session_id
+            raise
         items = [item for item in (messages.get("data") or []) if isinstance(item, dict)]
         user_created = ((sent.get("data") or {}).get("time") or {}).get("created") or 0
         assistants = [
@@ -313,12 +340,19 @@ class OpenCodeBackend:
             # 服务端时钟缺失或跨秒抖动时，退回最新一条 assistant。
             assistants = items
         if not assistants:
-            raise BackendError("OpenCode 没有返回 assistant 消息")
+            detail = event_stream.last_error if event_stream is not None else None
+            suffix = f"：{detail}" if detail else ""
+            raise BackendError(
+                f"OpenCode 没有返回 assistant 消息{suffix}",
+                backend_session_id=session_id,
+            )
         last = assistants[0]
         error = last.get("error")
         if error:
-            detail = error.get("message") if isinstance(error, dict) else str(error)
-            raise BackendError(f"OpenCode Agent 返回错误：{detail or '未知错误'}")
+            raise BackendError(
+                f"OpenCode Agent 返回错误：{_structured_error(error) or '未知错误'}",
+                backend_session_id=session_id,
+            )
 
         texts: list[str] = []
         fallback_events: list[dict[str, Any]] = []
@@ -353,8 +387,8 @@ class OpenCodeBackend:
                     "可用 OPENCODE_SERVER_USERNAME 覆盖"
                 )
             raise BackendError(f"OpenCode HTTP {exc.code}: {detail}") from exc
-        except URLError as exc:
-            raise BackendError(f"无法连接 OpenCode：{exc.reason}") from exc
+        except (URLError, TimeoutError, OSError) as exc:
+            _raise_opencode_transport_error(exc, self.timeout)
 
     def _get_json(self, path: str) -> dict[str, Any]:
         request = Request(
@@ -373,8 +407,8 @@ class OpenCodeBackend:
                     "可用 OPENCODE_SERVER_USERNAME 覆盖"
                 )
             raise BackendError(f"OpenCode HTTP {exc.code}: {detail}") from exc
-        except URLError as exc:
-            raise BackendError(f"无法连接 OpenCode：{exc.reason}") from exc
+        except (URLError, TimeoutError, OSError) as exc:
+            _raise_opencode_transport_error(exc, self.timeout)
         try:
             value = json.loads(decoded)
         except json.JSONDecodeError as exc:
@@ -401,8 +435,8 @@ class OpenCodeBackend:
                     "可用 OPENCODE_SERVER_USERNAME 覆盖"
                 )
             raise BackendError(f"OpenCode HTTP {exc.code}: {detail}") from exc
-        except URLError as exc:
-            raise BackendError(f"无法连接 OpenCode：{exc.reason}") from exc
+        except (URLError, TimeoutError, OSError) as exc:
+            _raise_opencode_transport_error(exc, self.timeout)
         try:
             value = json.loads(decoded)
         except json.JSONDecodeError as exc:
@@ -503,6 +537,8 @@ class _OpenCodeV2EventStream:
         self.session_id = session_id
         self.callback = callback
         self.events: list[dict[str, Any]] = []
+        self.last_error: str | None = None
+        self._tool_names: dict[str, str] = {}
         self._ready = threading.Event()
         self._idle = threading.Event()
         self._stop = threading.Event()
@@ -552,9 +588,11 @@ class _OpenCodeV2EventStream:
                     data = event.get("data") or {}
                     if data.get("sessionID") != self.session_id:
                         continue
-                    normalized = _normalize_opencode_v2_event(event)
+                    normalized = _normalize_opencode_v2_event(event, self._tool_names)
                     if normalized is None:
                         continue
+                    if normalized.get("type") == "error":
+                        self.last_error = normalized.get("message") or self.last_error
                     self.events.append(normalized)
                     _emit(self.callback, normalized)
                     if normalized.get("type") == "session_idle":
@@ -565,25 +603,31 @@ class _OpenCodeV2EventStream:
             self._ready.set()
 
 
-def _normalize_opencode_v2_event(event: dict[str, Any]) -> dict[str, Any] | None:
+def _normalize_opencode_v2_event(
+    event: dict[str, Any], tool_names: dict[str, str] | None = None
+) -> dict[str, Any] | None:
     event_type = event.get("type")
     data = event.get("data") or {}
     session_id = data.get("sessionID")
     if event_type == "session.execution.started":
         return {"type": "session_status", "sessionID": session_id, "status": "running"}
-    if event_type in (
-        "session.execution.succeeded",
-        "session.execution.failed",
-        "session.execution.interrupted",
-    ):
+    if event_type in ("session.execution.succeeded", "session.execution.interrupted"):
+        return {"type": "session_idle", "sessionID": session_id}
+    if event_type == "session.execution.failed":
+        return {
+            "type": "error",
+            "sessionID": session_id,
+            "message": _structured_error(data.get("error")) or "execution failed",
+        }
+    if event_type == "session.idle":
         return {"type": "session_idle", "sessionID": session_id}
     if event_type == "session.step.started":
         return {"type": "step_start", "sessionID": session_id, "part": {}}
-    if event_type == "session.step.ended":
+    if event_type in ("session.step.ended", "session.step.failed"):
         tokens = data.get("tokens") or {}
         total = sum(int(tokens.get(key) or 0) for key in ("input", "output", "reasoning"))
         part = {
-            "reason": data.get("finish") or "?",
+            "reason": data.get("finish") or ("error" if event_type.endswith("failed") else "?"),
             "tokens": {"total": total},
             "cost": data.get("cost"),
         }
@@ -595,20 +639,64 @@ def _normalize_opencode_v2_event(event: dict[str, Any]) -> dict[str, Any] | None
         return {
             "type": "reasoning_delta",
             "sessionID": session_id,
-            "partID": data.get("reasoningID") or "",
+            "partID": (
+                f"{data.get('assistantMessageID') or ''}:{data.get('ordinal') or 0}"
+            ),
             "text": str(text),
         }
-    if event_type in ("session.tool.started", "session.tool.ended"):
-        part = {
-            "tool": data.get("tool") or data.get("name") or "?",
-            "state": {
-                "status": "running" if event_type.endswith("started") else "completed",
-                "input": data.get("input"),
-                "output": data.get("output"),
-            },
+    if event_type == "session.tool.input.started":
+        name = str(data.get("name") or "?")
+        if tool_names is not None and data.get("id"):
+            tool_names[str(data["id"])] = name
+        return {
+            "type": "tool_use",
+            "sessionID": session_id,
+            "part": {"tool": name, "state": {"status": "preparing"}},
         }
-        return {"type": "tool_use", "sessionID": session_id, "part": part}
+    if event_type in (
+        "session.tool.called",
+        "session.tool.success",
+        "session.tool.failed",
+    ):
+        tool_id = str(data.get("id") or "")
+        name = (tool_names or {}).get(tool_id) or tool_id or "?"
+        if event_type == "session.tool.called":
+            state = {"status": "running", "input": data.get("input")}
+        elif event_type == "session.tool.success":
+            state = {
+                "status": "completed",
+                "output": data.get("content"),
+                "metadata": data.get("metadata"),
+            }
+        else:
+            state = {
+                "status": "error",
+                "output": _structured_error(data.get("error")) or data.get("content"),
+            }
+        return {
+            "type": "tool_use",
+            "sessionID": session_id,
+            "part": {"tool": name, "state": state},
+        }
+    if event_type == "session.retry.scheduled":
+        return {"type": "session_status", "sessionID": session_id, "status": "retry"}
+    if event_type == "session.compaction.started":
+        return {"type": "session_status", "sessionID": session_id, "status": "compacting"}
     return None
+
+
+def _structured_error(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        detail = value.get("message") or value.get("name") or value.get("type")
+        if detail:
+            return str(detail)
+        try:
+            return json.dumps(value, ensure_ascii=False)[:300]
+        except (TypeError, ValueError):
+            return str(value)[:300]
+    return str(value)[:300]
 
 
 def _normalize_opencode_event(
@@ -676,6 +764,14 @@ def _normalize_opencode_event(
 
 def _without_type(value: dict[str, Any]) -> dict[str, Any]:
     return {key: item for key, item in value.items() if key != "type"}
+
+
+def _raise_opencode_transport_error(exc: BaseException, timeout: float) -> None:
+    reason = getattr(exc, "reason", exc)
+    text = str(reason).lower()
+    if isinstance(reason, TimeoutError) or "timed out" in text or "timeout" in text:
+        raise BackendError(f"OpenCode 请求超时（{timeout:g}s）") from exc
+    raise BackendError(f"无法连接 OpenCode：{reason}") from exc
 
 
 def _opencode_v2_model_ref(model: str) -> dict[str, Any] | None:

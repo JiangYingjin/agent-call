@@ -120,7 +120,12 @@ def run_agent(
                 **run_kwargs,
             )
         except Exception as exc:
-            store.update(conversation_id, status="failed", last_error=str(exc))
+            store.update(
+                conversation_id,
+                status="failed",
+                last_error=str(exc),
+                backend_session_id=getattr(exc, "backend_session_id", None),
+            )
             raise AgentError(conversation_id, exc) from exc
         store.update(
             conversation_id,
