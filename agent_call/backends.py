@@ -151,6 +151,7 @@ class OpenCodeBackend:
         self.timeout = timeout or 3600
         self.username = read_credential("opencode/web/username", "OPENCODE_SERVER_USERNAME") or "opencode"
         self.password = read_credential("opencode/web/password", "OPENCODE_SERVER_PASSWORD")
+        self._api_generation: int | None = None
 
     def run(
         self,
@@ -161,6 +162,14 @@ class OpenCodeBackend:
         model: str,
         on_event: EventCallback | None = None,
     ) -> BackendResult:
+        if self._generation() == 2:
+            return self._run_v2(
+                prompt,
+                backend_session_id=backend_session_id,
+                cwd=cwd,
+                model=model,
+                on_event=on_event,
+            )
         session_id = backend_session_id
         if not session_id:
             created = self._request(
@@ -212,6 +221,167 @@ class OpenCodeBackend:
             response_session_id,
             events=events,
         )
+
+    def _generation(self) -> int:
+        """探测服务端 API 代际：v2 的 /api/info 返回 JSON 且 version >= 2。"""
+        if self._api_generation is not None:
+            return self._api_generation
+        try:
+            request = Request(
+                self.server_url + "/api/info",
+                headers=self._auth_headers(),
+                method="GET",
+            )
+            with urlopen(request, timeout=min(self.timeout, 10)) as response:
+                raw = response.read(65536)
+                content_type = (response.headers.get("Content-Type") or "").lower()
+            if "json" in content_type:
+                info = json.loads(raw.decode("utf-8"))
+                version = str(info.get("version") or "")
+                self._api_generation = 2 if version.startswith("2.") else 1
+            else:
+                self._api_generation = 1
+        except (OSError, URLError, HTTPError, ValueError, AttributeError):
+            self._api_generation = 1
+        return self._api_generation
+
+    def _run_v2(
+        self,
+        prompt: str,
+        *,
+        backend_session_id: str | None,
+        cwd: str,
+        model: str,
+        on_event: EventCallback | None,
+    ) -> BackendResult:
+        session_id = backend_session_id
+        model_ref = _opencode_v2_model_ref(model)
+        if not session_id:
+            payload: dict[str, Any] = {
+                "title": prompt.strip()[:80] or "ac session",
+                "location": {"directory": cwd},
+            }
+            if model_ref:
+                payload["model"] = model_ref
+            created = self._request("/api/session", method="POST", payload=payload)
+            session_id = str(((created.get("data") or {}).get("id")) or "")
+            if not session_id:
+                raise BackendError("OpenCode 创建 session 后没有返回 id")
+        elif model_ref:
+            try:
+                self._request(
+                    f"/api/session/{quote(session_id, safe='')}/model",
+                    method="POST",
+                    payload=model_ref,
+                )
+            except BackendError:
+                # 模型切换失败不阻断执行，沿用会话原模型。
+                pass
+
+        event_stream = None
+        if on_event is not None:
+            event_stream = _OpenCodeV2EventStream(self, session_id, on_event)
+            event_stream.start()
+        try:
+            sent = self._request(
+                f"/api/session/{quote(session_id, safe='')}/prompt",
+                method="POST",
+                payload={"text": prompt},
+            )
+            self._request_empty(
+                f"/api/experimental/session/{quote(session_id, safe='')}/wait",
+                method="POST",
+            )
+            if event_stream is not None:
+                event_stream.wait_idle(timeout=2)
+        finally:
+            if event_stream is not None:
+                event_stream.close()
+
+        messages = self._get_json(
+            f"/api/session/{quote(session_id, safe='')}/message"
+            "?type=assistant&order=desc&limit=20"
+        )
+        items = [item for item in (messages.get("data") or []) if isinstance(item, dict)]
+        user_created = ((sent.get("data") or {}).get("time") or {}).get("created") or 0
+        assistants = [
+            item
+            for item in items
+            if ((item.get("time") or {}).get("created") or 0) >= user_created
+        ]
+        if not assistants:
+            # 服务端时钟缺失或跨秒抖动时，退回最新一条 assistant。
+            assistants = items
+        if not assistants:
+            raise BackendError("OpenCode 没有返回 assistant 消息")
+        last = assistants[0]
+        error = last.get("error")
+        if error:
+            detail = error.get("message") if isinstance(error, dict) else str(error)
+            raise BackendError(f"OpenCode Agent 返回错误：{detail or '未知错误'}")
+
+        texts: list[str] = []
+        fallback_events: list[dict[str, Any]] = []
+        for content in last.get("content") or []:
+            if not isinstance(content, dict):
+                continue
+            content_type = content.get("type")
+            if content_type == "text" and content.get("text"):
+                texts.append(str(content["text"]))
+            fallback_events.append({"type": content_type, **content})
+        events = (
+            event_stream.events
+            if event_stream is not None and event_stream.events
+            else fallback_events
+        )
+        return BackendResult("".join(texts), session_id, events=events)
+
+    def _request_empty(self, path: str, *, method: str) -> None:
+        request = Request(
+            self.server_url + path,
+            headers=self._auth_headers(),
+            method=method,
+        )
+        try:
+            with urlopen(request, timeout=self.timeout) as response:
+                response.read()
+        except HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:500]
+            if exc.code == 401:
+                detail = (
+                    "请检查 OPENCODE_SERVER_PASSWORD；用户名默认是 opencode，"
+                    "可用 OPENCODE_SERVER_USERNAME 覆盖"
+                )
+            raise BackendError(f"OpenCode HTTP {exc.code}: {detail}") from exc
+        except URLError as exc:
+            raise BackendError(f"无法连接 OpenCode：{exc.reason}") from exc
+
+    def _get_json(self, path: str) -> dict[str, Any]:
+        request = Request(
+            self.server_url + path,
+            headers=self._auth_headers(),
+            method="GET",
+        )
+        try:
+            with urlopen(request, timeout=self.timeout) as response:
+                decoded = response.read().decode("utf-8")
+        except HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:500]
+            if exc.code == 401:
+                detail = (
+                    "请检查 OPENCODE_SERVER_PASSWORD；用户名默认是 opencode，"
+                    "可用 OPENCODE_SERVER_USERNAME 覆盖"
+                )
+            raise BackendError(f"OpenCode HTTP {exc.code}: {detail}") from exc
+        except URLError as exc:
+            raise BackendError(f"无法连接 OpenCode：{exc.reason}") from exc
+        try:
+            value = json.loads(decoded)
+        except json.JSONDecodeError as exc:
+            raise BackendError("OpenCode 返回了非 JSON 响应") from exc
+        if not isinstance(value, dict):
+            raise BackendError("OpenCode 返回的响应不是对象")
+        return value
 
     def _request(self, path: str, *, method: str, payload: dict[str, Any]) -> dict[str, Any]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -325,6 +495,122 @@ class _OpenCodeEventStream:
             self._ready.set()
 
 
+class _OpenCodeV2EventStream:
+    """v2 服务的事件流（/api/event），只做 verbose 观测，不影响主请求。"""
+
+    def __init__(self, backend: OpenCodeBackend, session_id: str, callback: EventCallback):
+        self.backend = backend
+        self.session_id = session_id
+        self.callback = callback
+        self.events: list[dict[str, Any]] = []
+        self._ready = threading.Event()
+        self._idle = threading.Event()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._response = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._read, daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=5)
+
+    def wait_idle(self, timeout: float) -> None:
+        self._idle.wait(timeout=timeout)
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._response is not None:
+            try:
+                self._response.close()
+            except OSError:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+
+    def _read(self) -> None:
+        try:
+            request = Request(
+                self.backend.server_url + "/api/event",
+                headers=self.backend._auth_headers(),
+                method="GET",
+            )
+            with urlopen(request, timeout=self.backend.timeout) as response:
+                self._response = response
+                self._ready.set()
+                while not self._stop.is_set():
+                    line = response.readline()
+                    if not line:
+                        break
+                    if not line.startswith(b"data:"):
+                        continue
+                    try:
+                        event = json.loads(line[5:].strip())
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    data = event.get("data") or {}
+                    if data.get("sessionID") != self.session_id:
+                        continue
+                    normalized = _normalize_opencode_v2_event(event)
+                    if normalized is None:
+                        continue
+                    self.events.append(normalized)
+                    _emit(self.callback, normalized)
+                    if normalized.get("type") == "session_idle":
+                        self._idle.set()
+        except (OSError, URLError, AttributeError):
+            pass
+        finally:
+            self._ready.set()
+
+
+def _normalize_opencode_v2_event(event: dict[str, Any]) -> dict[str, Any] | None:
+    event_type = event.get("type")
+    data = event.get("data") or {}
+    session_id = data.get("sessionID")
+    if event_type == "session.execution.started":
+        return {"type": "session_status", "sessionID": session_id, "status": "running"}
+    if event_type in (
+        "session.execution.succeeded",
+        "session.execution.failed",
+        "session.execution.interrupted",
+    ):
+        return {"type": "session_idle", "sessionID": session_id}
+    if event_type == "session.step.started":
+        return {"type": "step_start", "sessionID": session_id, "part": {}}
+    if event_type == "session.step.ended":
+        tokens = data.get("tokens") or {}
+        total = sum(int(tokens.get(key) or 0) for key in ("input", "output", "reasoning"))
+        part = {
+            "reason": data.get("finish") or "?",
+            "tokens": {"total": total},
+            "cost": data.get("cost"),
+        }
+        return {"type": "step_finish", "sessionID": session_id, "part": part}
+    if event_type == "session.reasoning.delta":
+        text = data.get("delta")
+        if not text:
+            return None
+        return {
+            "type": "reasoning_delta",
+            "sessionID": session_id,
+            "partID": data.get("reasoningID") or "",
+            "text": str(text),
+        }
+    if event_type in ("session.tool.started", "session.tool.ended"):
+        part = {
+            "tool": data.get("tool") or data.get("name") or "?",
+            "state": {
+                "status": "running" if event_type.endswith("started") else "completed",
+                "input": data.get("input"),
+                "output": data.get("output"),
+            },
+        }
+        return {"type": "tool_use", "sessionID": session_id, "part": part}
+    return None
+
+
 def _normalize_opencode_event(
     event: dict[str, Any], emitted_parts: dict[str, str] | None = None
 ) -> dict[str, Any] | None:
@@ -390,6 +676,15 @@ def _normalize_opencode_event(
 
 def _without_type(value: dict[str, Any]) -> dict[str, Any]:
     return {key: item for key, item in value.items() if key != "type"}
+
+
+def _opencode_v2_model_ref(model: str) -> dict[str, Any] | None:
+    if "/" not in model:
+        return None
+    provider_id, model_id = model.split("/", 1)
+    if not provider_id or not model_id:
+        return None
+    return {"providerID": provider_id, "id": model_id}
 
 
 def _opencode_response_error(info: dict[str, Any], text: str) -> str | None:
