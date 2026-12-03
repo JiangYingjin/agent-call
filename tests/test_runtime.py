@@ -21,6 +21,21 @@ class FakeBackend:
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_backend_default_cwd(self):
+        self.assertEqual(
+            runtime._resolve_cwd(None, None, "zcode"), str(Path.home() / ".cursor")
+        )
+        self.assertEqual(
+            runtime._resolve_cwd(None, None, "codex"), str(Path.home() / "work")
+        )
+        # 显式 --cwd 与已绑定会话仍然优先
+        self.assertEqual(
+            runtime._resolve_cwd("/tmp/project", None, "zcode"), "/tmp/project"
+        )
+        self.assertEqual(
+            runtime._resolve_cwd(None, "/tmp/bound", "zcode"), "/tmp/bound"
+        )
+
     def test_outer_id_reuses_backend_id(self):
         FakeBackend.calls = []
         old = runtime.BACKENDS.get("fake")

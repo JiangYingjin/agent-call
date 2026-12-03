@@ -204,13 +204,45 @@ class BackendFlowTests(unittest.TestCase):
         self.assertNotIn("createSession", methods)
         self.assertEqual(methods[0], "readSession")
 
-    def test_remote_workspace_without_project_fails(self):
+    def test_remote_workspace_without_project_registers_and_retries(self):
+        calls = {"create": 0}
+
+        def responder(method, args):
+            if method == "createSession":
+                calls["create"] += 1
+                if calls["create"] == 1:
+                    return RuntimeError("project.remote-project-required")
+                return {"session": {"sessionId": "sess_new"}}
+            if method == "readProjects":
+                return []
+            if method == "saveProject":
+                return {"id": "proj_new"}
+            raise AssertionError(method)
+
         backend = ZCodeBackend("ws://", timeout=5)
-        backend.tasks_index = mock.Mock()
-        backend.tasks_index.exists.return_value = False
-        workspace = {"workspacePath": "/root/.cursor", "workspaceIdentity": "remote:server:t:/root/.cursor"}
-        with mock.patch.dict("os.environ", {"AC_ZCODE_PROJECT_ID": ""}, clear=False):
-            with self.assertRaisesRegex(Exception, "需要 ZCode 项目"):
+        backend._project_id = lambda workspace: ""  # type: ignore[method-assign]
+        socket = FakeCoreSocket(responder)
+        backend._ws = socket
+        workspace = {"workspacePath": "/root/proj/agent-call", "workspaceIdentity": "remote:server:t:/root/proj/agent-call"}
+        with mock.patch.dict("os.environ", {"AC_ZCODE_AUTO_PROJECT": "1"}, clear=False):
+            self.assertEqual(backend._create_session(workspace), "sess_new")
+        methods = [method for method, _ in socket.requests]
+        self.assertIn("saveProject", methods)
+        self.assertEqual(methods.count("createSession"), 2)
+        retried = socket.requests[-1][1][0]
+        self.assertEqual(retried["projectId"], "proj_new")
+        save_args = next(args for method, args in socket.requests if method == "saveProject")[0]
+        self.assertEqual(save_args["roots"], ["/root/proj/agent-call"])
+
+    def test_auto_project_disabled_reports_actionable_error(self):
+        backend = ZCodeBackend("ws://", timeout=5)
+        backend._project_id = lambda workspace: ""  # type: ignore[method-assign]
+        backend._ws = FakeCoreSocket(
+            lambda method, args: RuntimeError("project.remote-project-required")
+        )
+        workspace = {"workspacePath": "/root/proj/agent-call", "workspaceIdentity": "remote:server:t:/root/proj/agent-call"}
+        with mock.patch.dict("os.environ", {"AC_ZCODE_AUTO_PROJECT": "0"}, clear=False):
+            with self.assertRaisesRegex(Exception, "AC_ZCODE_PROJECT_ID"):
                 backend._create_session(workspace)
 
 

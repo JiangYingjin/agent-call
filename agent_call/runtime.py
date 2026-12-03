@@ -219,7 +219,14 @@ def _resolve_session_id(explicit: str | None) -> str:
 def _resolve_cwd(requested: str | None, stored: str | None, backend: str | None = None) -> str:
     if requested or stored:
         return str(Path(requested or stored).expanduser().resolve())
-    default = Path.home() / "work" if backend == "codex" else Path.cwd()
+    if backend == "zcode":
+        # ZCode 会话要落在桌面端已注册项目里才能实时可见；~/.cursor 是 server
+        # 上默认存在的项目，作为不传 --cwd 时的稳定默认，避免受执行目录影响。
+        default = Path.home() / ".cursor"
+    elif backend == "codex":
+        default = Path.home() / "work"
+    else:
+        default = Path.cwd()
     return str(default.expanduser().resolve())
 
 

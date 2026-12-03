@@ -68,6 +68,7 @@ ac -v --backend opencode --model luna-fast "检查当前项目"
 | `AC_ZCODE_TOKEN` / `AC_ZCODE_TOKEN_FILE` | `run/ingress-token` | core 的 Bearer token |
 | `AC_ZCODE_WORKSPACE_IDENTITY` | 自动查 `tasks-index.sqlite` | 会话的 remote workspace key；决定桌面端是否可见 |
 | `AC_ZCODE_PROJECT_ID` | 自动查 `tasks-index.sqlite` | remote 项目 id；桌面端已在项目里打开过该目录时自动解析 |
+| `AC_ZCODE_AUTO_PROJECT` | `1` | cwd 未注册为 ZCode 项目时自动通过 `project` channel 注册并重试；设 `0` 关闭 |
 | `AC_ZCODE_MODE` | `build` | 新会话权限模式：`build` / `guarded` / `yolo` |
 | `AC_ZCODE_PROVIDER` | 空 | `-m` 只给模型名时使用的 providerId |
 | `KILO_SERVER_PASSWORD` | 由 Kilo 读取 | 不由 `ac` 写入或打印 |
@@ -81,7 +82,7 @@ ac -v --backend opencode --model luna-fast "检查当前项目"
 
 Codex 后端的会话默认工作目录是 `~/work`，并把 Codex 返回的 thread ID 写入同一份 SQLite 会话映射；因此后续 `ac -s ...` 会继续原 Codex thread。只要桌面端把该目录识别为 Work 项目，app-server 创建的 thread 会自动出现在该项目中。桌面端排序由其 sidebar 偏好控制，推荐设置 `projects=updated_at`；`ac` 本身不伪造或直接写桌面端私有状态。
 
-ZCode 后端不自己启动 agent，而是复用 core 的 `zcode-agent` channel 创建会话并发送消息；会话由 core 写入 `tasks-index`，因此**ZCode 桌面端的任务列表会实时出现该会话**（实测 4.0.0）。要让会话落在桌面端已有项目里，`--cwd` 需要指向该项目目录（例如 server 上的 `/root/.cursor`）；`ac` 会从 `tasks-index.sqlite` 自动解析该目录的 remote workspace identity 与 project id。
+ZCode 后端不自己启动 agent，而是复用 core 的 `zcode-agent` channel 创建会话并发送消息；会话由 core 写入 `tasks-index`，因此**ZCode 桌面端的任务列表会实时出现该会话**（实测 4.0.0）。不传 `--cwd` 时默认使用 `~/.cursor`（桌面端已注册项目，不随执行目录漂移）；显式 `--cwd` 与已绑定会话优先。`ac` 会从 `tasks-index.sqlite` 自动解析该目录的 remote workspace identity 与 project id；若该 cwd 还不是桌面端项目（remote host 会以 `project.remote-project-required` 拒绝），`ac` 通过 `project` channel 自动把它注册为项目后重试（`AC_ZCODE_AUTO_PROJECT=0` 可关闭）。自动注册的项目会出现在桌面端项目列表，不需要时可在桌面端删除。
 
 ## 输出与故障排除
 

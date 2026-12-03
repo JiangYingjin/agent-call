@@ -31,6 +31,7 @@ except ImportError:  # pragma: no cover - exercised in an unprovisioned environm
 from .backends import BackendError, BackendResult, EventCallback
 
 CHANNEL = "zcode-agent"
+PROJECT_CHANNEL = "project"
 DEFAULT_SERVER_ROOT = "~/.zcode/server"
 DEFAULT_TASKS_INDEX = "~/.zcode/v2/tasks-index.sqlite"
 
@@ -147,13 +148,18 @@ class ZCodeBackend:
         return url, token
 
     def _call(
-        self, method: str, params: Any = None, *, timeout: float | None = None
+        self,
+        method: str,
+        params: Any = None,
+        *,
+        timeout: float | None = None,
+        channel: str = CHANNEL,
     ) -> Any:
         if self._ws is None:
             raise BackendError("ZCode core 连接尚未建立")
         request_id = self._next_id
         self._next_id += 1
-        body = _serialize([_MSG_PROMISE, request_id, CHANNEL, method]) + _serialize(
+        body = _serialize([_MSG_PROMISE, request_id, channel, method]) + _serialize(
             params if params is not None else []
         )
         frame = bytearray(_HEADER_SIZE + len(body))
@@ -215,16 +221,69 @@ class ZCodeBackend:
         project_id = self._project_id(workspace)
         if project_id:
             params["projectId"] = project_id
-        elif workspace.get("workspaceIdentity"):
-            raise BackendError(
-                "remote workspace 需要 ZCode 项目：请先在桌面端打开该工作区，"
-                "或设置 AC_ZCODE_PROJECT_ID"
-            )
-        snapshot = self._call("createSession", [params])
+        try:
+            snapshot = self._call("createSession", [params])
+        except BackendError as exc:
+            # remote host（桌面的 SSH 项目）要求会话必须属于已注册项目；
+            # 任意 cwd 首次使用时自动把该目录注册为项目并重试（可用
+            # AC_ZCODE_AUTO_PROJECT=0 关闭），避免每次换目录都要在桌面端手加项目。
+            if project_id or "project.remote-project-required" not in str(exc):
+                raise
+            params["projectId"] = self._register_project(workspace["workspacePath"])
+            snapshot = self._call("createSession", [params])
         session_id = _session_id(snapshot)
         if not session_id:
             raise BackendError("ZCode 创建会话后没有返回 sessionId")
         return session_id
+
+    def _register_project(self, path: str) -> str:
+        """把 cwd 注册为 ZCode 项目；已注册则复用，失败时抛出带指引的错误。"""
+        if os.environ.get("AC_ZCODE_AUTO_PROJECT", "1").strip() == "0":
+            raise BackendError(
+                f"cwd={path} 还没有 ZCode 项目：remote 工作区要求会话属于已注册项目。"
+                "请先在桌面端把该目录添加为项目，或设置 AC_ZCODE_PROJECT_ID；"
+                "也可去掉 AC_ZCODE_AUTO_PROJECT=0 让 ac 自动注册。"
+            )
+        try:
+            projects = self._call("readProjects", [{}], channel=PROJECT_CHANNEL)
+        except BackendError as exc:
+            raise BackendError(
+                f"cwd={path} 还没有 ZCode 项目，且读取项目列表失败：{exc}。"
+                "请先在桌面端把该目录添加为项目，或设置 AC_ZCODE_PROJECT_ID。"
+            ) from exc
+        existing = projects if isinstance(projects, list) else []
+        for project in existing:
+            if not isinstance(project, dict) or project.get("deleted"):
+                continue
+            roots = [
+                str(root.get("rootPath"))
+                for root in project.get("roots") or []
+                if isinstance(root, dict)
+            ]
+            if path in roots:
+                return str(project.get("id") or "")
+        name = Path(path).name or "workspace"
+        taken = {str(project.get("name")) for project in existing if isinstance(project, dict)}
+        candidate = name
+        suffix = 2
+        while candidate in taken:
+            candidate = f"{name}-{suffix}"
+            suffix += 1
+        try:
+            created = self._call(
+                "saveProject",
+                [{"name": candidate, "roots": [path]}],
+                channel=PROJECT_CHANNEL,
+            )
+        except BackendError as exc:
+            raise BackendError(
+                f"cwd={path} 还没有 ZCode 项目，自动注册失败：{exc}。"
+                "请先在桌面端把该目录添加为项目，或设置 AC_ZCODE_PROJECT_ID。"
+            ) from exc
+        project_id = str((created or {}).get("id") or "") if isinstance(created, dict) else ""
+        if not project_id:
+            raise BackendError(f"cwd={path} 自动注册 ZCode 项目后没有返回项目 ID")
+        return project_id
 
     def _send_prompt(
         self,
