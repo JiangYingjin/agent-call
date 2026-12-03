@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from agent_call.zcode_backend import (
@@ -97,7 +98,14 @@ class SerializationTests(unittest.TestCase):
 
 class HelperTests(unittest.TestCase):
     def test_model_selection(self):
-        with mock.patch.dict("os.environ", {"AC_ZCODE_PROVIDER": ""}, clear=False):
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "AC_ZCODE_PROVIDER": "",
+                "AC_ZCODE_PROVIDER_CONFIG": "/nonexistent/provider_config.json",
+            },
+            clear=False,
+        ):
             self.assertEqual(
                 _model_selection("ed15aec2/dsf"),
                 {"providerId": "ed15aec2", "modelId": "dsf"},
@@ -105,6 +113,65 @@ class HelperTests(unittest.TestCase):
             self.assertIsNone(_model_selection("dsf"))
         with mock.patch.dict("os.environ", {"AC_ZCODE_PROVIDER": "prov"}, clear=False):
             self.assertEqual(_model_selection("dsf"), {"providerId": "prov", "modelId": "dsf"})
+
+    def test_reasoning_level_prefers_max(self):
+        catalog = [
+            {
+                "ref": {"providerId": "prov", "modelId": "main"},
+                "reasoning": {
+                    "levels": [{"value": "disabled"}, {"value": "enabled"}, {"value": "max"}],
+                    "defaultLevel": "enabled",
+                },
+            }
+        ]
+        with mock.patch.dict("os.environ", {"AC_ZCODE_PROVIDER": "prov"}, clear=False):
+            self.assertEqual(
+                _model_selection("main", catalog),
+                {
+                    "providerId": "prov",
+                    "modelId": "main",
+                    "options": {"reasoningLevel": "max"},
+                },
+            )
+            self.assertEqual(
+                _model_selection("main$high", catalog)["options"],
+                {"reasoningLevel": "high"},
+            )
+
+    def test_model_provider_resolved_from_config(self):
+        import json
+        import tempfile
+
+        payload = {
+            "config": {
+                "providerOrder": ["prov_b", "prov_a"],
+                "providerConfigRules": {
+                    "providerRules": [
+                        {"providerId": "prov_a", "config": {"modelOrder": ["dsf"]}},
+                        {"providerId": "prov_b", "config": {"personalModelIds": ["main"]}},
+                    ]
+                },
+            }
+        }
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
+            json.dump(payload, handle)
+            path = handle.name
+        try:
+            with mock.patch.dict(
+                "os.environ",
+                {"AC_ZCODE_PROVIDER": "", "AC_ZCODE_PROVIDER_CONFIG": path},
+                clear=False,
+            ):
+                self.assertEqual(
+                    _model_selection("main"),
+                    {"providerId": "prov_b", "modelId": "main"},
+                )
+                self.assertEqual(
+                    _model_selection("dsf"),
+                    {"providerId": "prov_a", "modelId": "dsf"},
+                )
+        finally:
+            Path(path).unlink(missing_ok=True)
 
     def test_message_role_and_text(self):
         message = {
@@ -167,8 +234,10 @@ class BackendFlowTests(unittest.TestCase):
         self.assertEqual(methods[:3], ["createSession", "sendPrompt", "readSession"])
         create_args = socket.requests[0][1][0]
         self.assertEqual(create_args["projectId"], "proj_1")
-        self.assertEqual(create_args["mode"], "build")
+        self.assertEqual(create_args["mode"], "yolo")
         self.assertEqual(create_args["workspacePath"], "/root/.cursor")
+        send_args = socket.requests[1][1][0]
+        self.assertEqual(send_args["mode"], "yolo")
         self.assertEqual(
             create_args["workspaceIdentity"], "remote:server:t:/root/.cursor"
         )

@@ -106,6 +106,14 @@ class CodexBackend:
             terminal_turn = (self._terminal or {}).get("turn") or {}
             status = terminal_turn.get("status")
             if status and status != "completed":
+                from .errors import StreamInterrupted
+
+                if status in ("interrupted", "cancelled", "canceled", "aborted"):
+                    raise StreamInterrupted(
+                        f"Codex turn 被中断（status={status}）",
+                        partial=bool(self._text_order),
+                        backend_session_id=session_id,
+                    )
                 raise BackendError(f"Codex turn 结束状态为 {status}")
             text = "".join(self._text_by_item[item_id] for item_id in self._text_order)
             if not text:
@@ -166,7 +174,9 @@ class CodexBackend:
                 result = message.get("result")
                 return result if isinstance(result, dict) else {}
             self._consume(message, on_event)
-        raise BackendError(f"Codex {method} 等待响应超时")
+        from .errors import BackendTimeout
+
+        raise BackendTimeout(f"Codex {method} 等待响应超时")
 
     def _wait_for_terminal(
         self,
@@ -185,7 +195,9 @@ class CodexBackend:
                 continue
             self._consume(message, on_event)
         if self._terminal is None:
-            raise BackendError(
+            from .errors import BackendTimeout
+
+            raise BackendTimeout(
                 f"Codex turn/completed 等待超时：thread={thread_id} turn={turn_id}"
             )
 
@@ -295,9 +307,13 @@ class CodexBackend:
             if websocket is not None and isinstance(exc, websocket.WebSocketTimeoutException):
                 if time.monotonic() < deadline:
                     return self._receive(deadline)
-            raise
+            from .errors import ConnectionFailed
+
+            raise ConnectionFailed(f"Codex WebSocket 读取失败：{exc}") from exc
         if raw is None:
-            raise RuntimeError("Codex WebSocket 提前关闭")
+            from .errors import ConnectionFailed
+
+            raise ConnectionFailed("Codex WebSocket 提前关闭")
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8")
         value = json.loads(raw)

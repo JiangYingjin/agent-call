@@ -46,6 +46,28 @@ ac -b zcode --cwd /root/.cursor "梳理这个项目的状态"
 ac -v --backend opencode --model luna-fast "检查当前项目"
 ```
 
+## 后台任务（jobs）
+
+```bash
+# 立即返回 job id，worker 在独立会话里运行
+ac --detach -b zcode --cwd ~/.agents -s ac_task_1 "整理今天的调研结论"
+ac bg -b zcode --cwd ~/.agents -s ac_task_2 "生成周报草稿"     # 等价别名
+
+ac jobs                        # 最近任务：id/session/backend/status/耗时
+ac status <job>                # 状态、退出码、session、attempts
+ac log <job>                   # 输出日志
+ac log <job> -f                # 跟随到结束
+ac wait <job>                  # 阻塞等待；退出码 = worker 真实退出码
+ac stop <job>                  # SIGTERM，必要时 SIGKILL
+```
+
+- job 目录：`~/.local/state/agent-call/jobs/<job_id>/`，含 `meta.json`、`output.log`、成功时的 `result.json`。
+- `meta.json` 只记 `prompt_sha256`，不存明文 prompt。
+- 同一 session 的 job 串行（复用会话锁），不同 session 可并行。
+- `--retry N`：只重试可重试错误（流式中断、超时、连接失败）；每次尝试写入 `attempts`。中断前已有部分输出时会切换会话（记为 `session_switched_to`）。
+- `ac stop` 会结束本地 worker；ZCode core 里已经开始的回合可能还会短暂运行。
+- prompt 恰好是子命令词（`jobs`/`status`/…）时，用 `ac -- "jobs"` 强制按 prompt 处理。
+
 没有 `-s/--session` 且没有 `AC_SESSION_ID` 时，`ac` 自动创建新的外层会话。`-s` 优先于环境变量；二者同时存在但不一致时会报错。同一编排任务必须使用同一个 `AC_STATE_DB`，否则外层 ID 找不到原来的后端映射，会被当作新会话。
 
 ## 配置
@@ -53,8 +75,11 @@ ac -v --backend opencode --model luna-fast "检查当前项目"
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `AC_STATE_DB` | `~/.local/state/ac/state.db` | 外层会话映射数据库 |
+| `AC_CONFIG` | `~/.config/agent-call/config.json` | 用户配置文件路径 |
+| `AC_JOBS_DIR` | `~/.local/state/agent-call/jobs` | 后台 job 目录 |
 | `AC_SESSION_ID` | 空 | 默认使用的外层会话 ID |
 | `AC_BACKEND` | `opencode` | 默认后端 |
+| `AC_CWD` | 空 | 未传 `--cwd` 时的默认工作目录（高于后端内置默认） |
 | `AC_MODEL` | `gateway/kilo` | 默认模型；`luna-fast` 会规范化为 `gateway/luna-fast` |
 | `AC_KILO_SERVER` | `http://127.0.0.1:8038` | Kilo 服务地址 |
 | `AC_OPENCODE_SERVER` | `http://127.0.0.1:8036` | OpenCode 服务地址 |
@@ -69,7 +94,9 @@ ac -v --backend opencode --model luna-fast "检查当前项目"
 | `AC_ZCODE_WORKSPACE_IDENTITY` | 自动查 `tasks-index.sqlite` | 会话的 remote workspace key；决定桌面端是否可见 |
 | `AC_ZCODE_PROJECT_ID` | 自动查 `tasks-index.sqlite` | remote 项目 id；桌面端已在项目里打开过该目录时自动解析 |
 | `AC_ZCODE_AUTO_PROJECT` | `1` | cwd 未注册为 ZCode 项目时自动通过 `project` channel 注册并重试；设 `0` 关闭 |
-| `AC_ZCODE_MODE` | `build` | 新会话权限模式：`build` / `guarded` / `yolo` |
+| `AC_ZCODE_MODE` | `yolo` | 每条 prompt 的权限模式：`build` / `guarded` / `yolo`（默认完全访问） |
+| `AC_ZCODE_MODEL` | `main` | 默认模型；支持 `provider/model` 或 `model$level` |
+| `AC_ZCODE_REASONING_LEVEL` | 模型目录的 `max` | 覆盖 reasoning level |
 | `AC_ZCODE_PROVIDER` | 空 | `-m` 只给模型名时使用的 providerId |
 | `KILO_SERVER_PASSWORD` | 由 Kilo 读取 | 不由 `ac` 写入或打印 |
 | `OPENCODE_SERVER_USERNAME` | `pass opencode/web/username` 或 `opencode` | OpenCode Basic auth 用户名，环境变量优先 |
@@ -82,11 +109,32 @@ ac -v --backend opencode --model luna-fast "检查当前项目"
 
 Codex 后端的会话默认工作目录是 `~/work`，并把 Codex 返回的 thread ID 写入同一份 SQLite 会话映射；因此后续 `ac -s ...` 会继续原 Codex thread。只要桌面端把该目录识别为 Work 项目，app-server 创建的 thread 会自动出现在该项目中。桌面端排序由其 sidebar 偏好控制，推荐设置 `projects=updated_at`；`ac` 本身不伪造或直接写桌面端私有状态。
 
-ZCode 后端不自己启动 agent，而是复用 core 的 `zcode-agent` channel 创建会话并发送消息；会话由 core 写入 `tasks-index`，因此**ZCode 桌面端的任务列表会实时出现该会话**（实测 4.0.0）。不传 `--cwd` 时默认使用 `~/.cursor`（桌面端已注册项目，不随执行目录漂移）；显式 `--cwd` 与已绑定会话优先。`ac` 会从 `tasks-index.sqlite` 自动解析该目录的 remote workspace identity 与 project id；若该 cwd 还不是桌面端项目（remote host 会以 `project.remote-project-required` 拒绝），`ac` 通过 `project` channel 自动把它注册为项目后重试（`AC_ZCODE_AUTO_PROJECT=0` 可关闭）。自动注册的项目会出现在桌面端项目列表，不需要时可在桌面端删除。
+ZCode 后端默认使用模型 `main`（reasoning level 为模型目录里的 `max`）、权限模式 `yolo`（完全访问，工具调用无需审批）；纯模型名会从桌面端 `provider_config.json` 反查 provider，也可显式写 `provider/model` 或 `model$level`。ZCode 后端不自己启动 agent，而是复用 core 的 `zcode-agent` channel 创建会话并发送消息；会话由 core 写入 `tasks-index`，因此**ZCode 桌面端的任务列表会实时出现该会话**（实测 4.0.0）。不传 `--cwd` 时默认使用 `~/.cursor`（桌面端已注册项目，不随执行目录漂移）；显式 `--cwd` 与已绑定会话优先。`ac` 会从 `tasks-index.sqlite` 自动解析该目录的 remote workspace identity 与 project id；若该 cwd 还不是桌面端项目（remote host 会以 `project.remote-project-required` 拒绝），`ac` 通过 `project` channel 自动把它注册为项目后重试（`AC_ZCODE_AUTO_PROJECT=0` 可关闭）。自动注册的项目会出现在桌面端项目列表，不需要时可在桌面端删除。
+
+## 配置文件
+
+`~/.config/agent-call/config.json`（可用 `AC_CONFIG` 覆盖）只提供默认值，优先级低于命令行参数和环境变量：
+
+```json
+{
+  "backend": "zcode",
+  "cwd": "~/.agents",
+  "detach_default": false
+}
+```
+
+`detach_default: true` 时，未显式 `--no-detach` 的调用默认后台执行。文件不存在或无法解析时行为与之前一致。
+
+推荐的 shell 配置：
+
+```bash
+export AC_BACKEND=zcode
+export AC_CWD=~/.agents
+```
 
 ## 输出与故障排除
 
-默认模式将 Agent 文本写入 stdout，会话信息和错误写入 stderr。`--json` 输出单个 JSON 对象，适合 Flow 或其他脚本解析；后端错误（包括 OpenCode 将下游 WebSocket 错误伪装成文本的情况）退出码非零，并包含外层会话 ID。
+默认模式将 Agent 文本写入 stdout，会话信息和错误写入 stderr。`--json` 输出单个 JSON 对象，适合 Flow 或其他脚本解析；后端错误（包括流式响应被远程中断、超时、连接失败，以及 OpenCode 将下游 WebSocket 错误伪装成文本的情况）一律退出码非零，并包含外层会话 ID；后台 job 的 `ac wait` 返回 worker 的真实退出码（`ac stop` 为 143/137）。
 
 `-v/--verbose` 会把后端实际返回的公开 reasoning 片段、工具调用、step 状态和结束信息格式化到 stderr；它不保证存在，也不代表模型未公开的隐藏思维链。stdout 仍只保留最终答案，因此可以安全地与管道组合。Kilo 从 JSONL 事件读取过程，OpenCode 通过带 `directory` 参数的全局 SSE `/event` 读取过程。
 

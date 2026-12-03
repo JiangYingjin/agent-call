@@ -19,7 +19,7 @@ from .zcode_backend import ZCodeBackend
 DEFAULT_BACKEND = "opencode"
 DEFAULT_MODEL = "gateway/kilo"
 DEFAULT_CODEX_MODEL = "default"
-DEFAULT_ZCODE_MODEL = ""
+DEFAULT_ZCODE_MODEL = "main"
 BACKENDS = {
     "kilo": KiloBackend,
     "opencode": OpenCodeBackend,
@@ -48,6 +48,10 @@ class AgentError(RuntimeError):
         super().__init__(f"会话 {conversation_id}：{cause}")
         self.conversation_id = conversation_id
         self.cause = cause
+        # 保留错误分类，供后台 job 判断是否重试。
+        self.retryable = bool(getattr(cause, "retryable", False))
+        self.kind = str(getattr(cause, "kind", "error"))
+        self.partial = bool(getattr(cause, "partial", False))
 
 
 def run_agent(
@@ -219,6 +223,10 @@ def _resolve_session_id(explicit: str | None) -> str:
 def _resolve_cwd(requested: str | None, stored: str | None, backend: str | None = None) -> str:
     if requested or stored:
         return str(Path(requested or stored).expanduser().resolve())
+    # AC_CWD 是用户级默认工作目录；命令行 --cwd 与已绑定会话仍然优先。
+    env_cwd = os.environ.get("AC_CWD", "").strip()
+    if env_cwd:
+        return str(Path(env_cwd).expanduser().resolve())
     if backend == "zcode":
         # ZCode 会话要落在桌面端已注册项目里才能实时可见；~/.cursor 是 server
         # 上默认存在的项目，作为不传 --cwd 时的稳定默认，避免受执行目录影响。
@@ -261,7 +269,6 @@ def _default_model(backend: str) -> str:
     if backend == "codex":
         return os.environ.get("AC_CODEX_MODEL", DEFAULT_CODEX_MODEL)
     if backend == "zcode":
-        # 空值表示沿用 ZCode 工作区/会话的当前模型，由 core 决定。
         return os.environ.get("AC_ZCODE_MODEL", DEFAULT_ZCODE_MODEL)
     return os.environ.get("AC_MODEL", DEFAULT_MODEL)
 

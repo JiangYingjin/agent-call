@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 from agent_call.cli import build_parser
 
@@ -12,6 +13,55 @@ class CliTests(unittest.TestCase):
     def test_backend_long_option_remains_supported(self):
         args = build_parser().parse_args(["--backend", "opencode", "检查"])
         self.assertEqual(args.backend, "opencode")
+
+
+class DetachTests(unittest.TestCase):
+    def test_detach_flags(self):
+        args = build_parser().parse_args(["--detach", "任务"])
+        self.assertTrue(args.detach)
+        args = build_parser().parse_args(["--no-detach", "任务"])
+        self.assertFalse(args.detach)
+        args = build_parser().parse_args(["任务"])
+        self.assertIsNone(args.detach)
+
+    def test_pick_prefers_cli_then_env_then_config(self):
+        from agent_call.cli import _pick
+
+        with mock.patch.dict("os.environ", {"AC_CWD": "/env"}, clear=False):
+            self.assertEqual(_pick("/cli", "AC_CWD", "/config"), "/cli")
+            self.assertEqual(_pick(None, "AC_CWD", "/config"), "/env")
+            with mock.patch.dict("os.environ", {"AC_CWD": ""}, clear=False):
+                self.assertEqual(_pick(None, "AC_CWD", "/config"), "/config")
+                self.assertIsNone(_pick(None, "AC_CWD", None))
+
+    def test_bg_alias_creates_job(self):
+        from agent_call import cli
+
+        fake_job = mock.Mock(job_id="20260101-000000-aaaaaa")
+        import contextlib
+        import io
+
+        with mock.patch.object(cli, "create_job", return_value=fake_job) as creator:
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = cli.main(["bg", "-b", "zcode", "任务"])
+        self.assertEqual(code, 0)
+        spec = creator.call_args.args[0]
+        self.assertEqual(spec.backend, "zcode")
+        self.assertEqual(creator.call_args.args[1], "任务")
+
+    def test_config_detach_default(self):
+        from agent_call import cli
+        from agent_call.config import Config
+
+        fake_job = mock.Mock(job_id="20260101-000000-bbbbbb")
+        import contextlib
+        import io
+
+        with mock.patch.object(cli, "load_config", return_value=Config(detach_default=True)):
+            with mock.patch.object(cli, "create_job", return_value=fake_job):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = cli.main(["任务"])
+        self.assertEqual(code, 0)
 
 
 if __name__ == "__main__":

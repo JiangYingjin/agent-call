@@ -15,14 +15,25 @@ from urllib.request import Request, urlopen
 
 from .codex_backend import CodexBackend
 from .credentials import read_credential
+from .errors import (
+    BackendError,
+    BackendTimeout,
+    ConnectionFailed,
+    RetryableBackendError,
+    StreamInterrupted,
+)
 
-
-class BackendError(RuntimeError):
-    """后端调用失败；可携带已创建的 backend session，便于失败后继续。"""
-
-    def __init__(self, message: str, *, backend_session_id: str | None = None):
-        super().__init__(message)
-        self.backend_session_id = backend_session_id
+__all__ = [
+    "BackendError",
+    "BackendResult",
+    "BackendTimeout",
+    "ConnectionFailed",
+    "EventCallback",
+    "KiloBackend",
+    "OpenCodeBackend",
+    "RetryableBackendError",
+    "StreamInterrupted",
+]
 
 
 @dataclass(frozen=True)
@@ -134,7 +145,7 @@ class KiloBackend:
             raise
         except subprocess.TimeoutExpired as exc:
             _terminate(process)
-            raise BackendError("kilo 执行超时") from exc
+            raise BackendTimeout("kilo 执行超时") from exc
         finally:
             if timer is not None:
                 timer.cancel()
@@ -212,6 +223,11 @@ class OpenCodeBackend:
             if isinstance(part, dict) and part.get("type") == "text" and part.get("text")
         ]
         text = "".join(texts)
+        if _is_interruption_text(text) and not info.get("error"):
+            raise StreamInterrupted(
+                f"OpenCode 流式响应被中断：{text[:200]}",
+                backend_session_id=session_id,
+            )
         error = _opencode_response_error(info, text)
         if error:
             raise BackendError(error)
@@ -282,10 +298,11 @@ class OpenCodeBackend:
                 # 模型切换失败不阻断执行，沿用会话原模型。
                 pass
 
-        event_stream = None
-        if on_event is not None:
-            event_stream = _OpenCodeV2EventStream(self, session_id, on_event)
-            event_stream.start()
+        # 始终订阅事件流：即使调用方没要 -v，也要靠 stream 判断远端是否中断。
+        event_stream = _OpenCodeV2EventStream(
+            self, session_id, on_event or _noop_event
+        )
+        event_stream.start()
         try:
             try:
                 sent = self._request(
@@ -314,11 +331,15 @@ class OpenCodeBackend:
                 except BackendError:
                     pass
                 raise
-            if event_stream is not None:
-                event_stream.wait_idle(timeout=2)
+            event_stream.wait_idle(timeout=2)
+            if event_stream.interrupted:
+                raise StreamInterrupted(
+                    "OpenCode 会话流式响应被远端中断（session.execution.interrupted）",
+                    partial=event_stream.has_output,
+                    backend_session_id=session_id,
+                )
         finally:
-            if event_stream is not None:
-                event_stream.close()
+            event_stream.close()
 
         try:
             messages = self._get_json(
@@ -530,7 +551,7 @@ class _OpenCodeEventStream:
 
 
 class _OpenCodeV2EventStream:
-    """v2 服务的事件流（/api/event），只做 verbose 观测，不影响主请求。"""
+    """v2 服务的事件流（/api/event）：既做 verbose 观测，也判定远端中断。"""
 
     def __init__(self, backend: OpenCodeBackend, session_id: str, callback: EventCallback):
         self.backend = backend
@@ -538,6 +559,8 @@ class _OpenCodeV2EventStream:
         self.callback = callback
         self.events: list[dict[str, Any]] = []
         self.last_error: str | None = None
+        self.interrupted = False
+        self.has_output = False
         self._tool_names: dict[str, str] = {}
         self._ready = threading.Event()
         self._idle = threading.Event()
@@ -588,6 +611,10 @@ class _OpenCodeV2EventStream:
                     data = event.get("data") or {}
                     if data.get("sessionID") != self.session_id:
                         continue
+                    event_type = event.get("type")
+                    if event_type == "session.execution.interrupted":
+                        self.interrupted = True
+                        self.has_output = bool(self.events)
                     normalized = _normalize_opencode_v2_event(event, self._tool_names)
                     if normalized is None:
                         continue
@@ -770,8 +797,26 @@ def _raise_opencode_transport_error(exc: BaseException, timeout: float) -> None:
     reason = getattr(exc, "reason", exc)
     text = str(reason).lower()
     if isinstance(reason, TimeoutError) or "timed out" in text or "timeout" in text:
-        raise BackendError(f"OpenCode 请求超时（{timeout:g}s）") from exc
-    raise BackendError(f"无法连接 OpenCode：{reason}") from exc
+        raise BackendTimeout(f"OpenCode 请求超时（{timeout:g}s）") from exc
+    raise ConnectionFailed(f"无法连接 OpenCode：{reason}") from exc
+
+
+_INTERRUPTION_MARKERS = (
+    "流式响应被远程中断",
+    "流式响应中断",
+    "远程中断",
+    "stream interrupted",
+    "connection closed",
+)
+
+
+def _is_interruption_text(text: str) -> bool:
+    """识别后端把「流式中断」写进正文、却没有标记 error 的响应。"""
+    snippet = (text or "").strip()
+    if not snippet or len(snippet) > 500:
+        return False
+    lowered = snippet.lower()
+    return any(marker.lower() in lowered for marker in _INTERRUPTION_MARKERS)
 
 
 def _opencode_v2_model_ref(model: str) -> dict[str, Any] | None:
@@ -796,6 +841,10 @@ def _opencode_response_error(info: dict[str, Any], text: str) -> str | None:
     if text.startswith(known_prefixes):
         return f"OpenCode 下游模型错误：{text}"
     return None
+
+
+def _noop_event(event: dict[str, Any]) -> None:
+    """不需要观测输出时仍订阅事件流，用于判定远端中断。"""
 
 
 def _emit(callback: EventCallback | None, event: dict[str, Any]) -> None:
@@ -841,7 +890,7 @@ def _post_json(
         detail = exc.read().decode("utf-8", errors="replace")[:500]
         raise BackendError(f"Agent 服务 HTTP {exc.code}: {detail}") from exc
     except URLError as exc:
-        raise BackendError(f"无法连接 Agent 服务：{exc.reason}") from exc
+        raise ConnectionFailed(f"无法连接 Agent 服务：{exc.reason}") from exc
     try:
         value = json.loads(decoded)
     except json.JSONDecodeError as exc:
