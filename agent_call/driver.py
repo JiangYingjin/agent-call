@@ -1,0 +1,285 @@
+"""常驻会话驱动：按顺序消费收件箱，在上一轮结束后启动下一轮。
+
+驱动本身不持有所在会话的 ``SessionStore`` 每轮锁；它只在真正调用
+``run_agent`` 时由后者加锁，因此与外部 ``ac -s`` 调用天然串行。驱动自身
+用独立文件锁保证"一个会话只有一个驱动"。
+
+进程入口：``python -m agent_call.driver <job_id>``。job 由
+``ac serve`` 创建，日志与状态复用 ``ac jobs/status/log/stop``。
+"""
+
+from __future__ import annotations
+
+import os
+import signal
+import sys
+import time
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from .events import format_event
+from .inbox import (
+    DONE,
+    FAILED,
+    PENDING,
+    RUNNING,
+    InboxMessage,
+    SessionInbox,
+    driver_lock,
+)
+from .jobs import Job, now_iso, reconcile
+from .runtime import prepare_session, run_agent
+
+Runner = Callable[[str], Any]
+EventSink = Callable[[str], None]
+
+
+@dataclass
+class DriveStats:
+    turns_completed: int = 0
+    turns_failed: int = 0
+    last_message_id: str | None = None
+
+
+def _noop(_: str) -> None:
+    pass
+
+
+def drive(
+    session_id: str,
+    runner: Runner,
+    *,
+    inbox: SessionInbox | None = None,
+    idle_timeout: float = 3600,
+    max_turns: int = 0,
+    stop_on_error: bool = False,
+    poll: float = 0.5,
+    should_stop: Callable[[], bool] | None = None,
+    log: EventSink = _noop,
+    on_turn_done: Callable[[DriveStats, InboxMessage], None] | None = None,
+) -> tuple[int, int, str]:
+    """消费队列直到空闲超时 / 达到轮次上限 / 收到停止信号。
+
+    返回 ``(退出码, 完成轮数, 结束原因)``。``runner`` 接收消息文本并返回
+    带 ``text`` 属性的结果；测试可注入假 runner。
+    """
+
+    inbox = inbox or SessionInbox()
+    stopping = should_stop or (lambda: False)
+    stale = inbox.fail_stale_running(
+        session_id, reason="驱动上次退出时该消息仍在执行；未自动重跑，请用 ac requeue"
+    )
+    if stale:
+        log(f"[ac] 结算了 {stale} 条上次异常退出遗留的 running 消息")
+
+    stats = DriveStats()
+    last_activity = time.monotonic()
+    while True:
+        if stopping():
+            return 143, stats.turns_completed, "stopped"
+        message = inbox.next_pending(session_id)
+        if message is None:
+            if max_turns and stats.turns_completed >= max_turns:
+                return 0, stats.turns_completed, "max_turns"
+            idle_for = time.monotonic() - last_activity
+            if idle_timeout > 0 and idle_for >= idle_timeout:
+                return 0, stats.turns_completed, "idle_timeout"
+            time.sleep(poll)
+            continue
+
+        if not inbox.mark_running(message.id):
+            # 另一路径抢先处理了同一条（正常不会发生），跳过。
+            continue
+        log(
+            f"[ac] turn#{stats.turns_completed + 1} start seq={message.seq} "
+            f"msg={message.id} chars={len(message.text)}"
+        )
+        try:
+            result = runner(message.text)
+        except BaseException as exc:  # noqa: BLE001 - 必须落消息终态
+            error = f"{type(exc).__name__}: {exc}"
+            inbox.mark_failed(message.id, error)
+            stats.turns_failed += 1
+            stats.last_message_id = message.id
+            last_activity = time.monotonic()
+            log(f"[ac] turn#{stats.turns_completed + 1} failed msg={message.id}: {error}")
+            if on_turn_done is not None:
+                on_turn_done(stats, message)
+            if stop_on_error:
+                return 1, stats.turns_completed, "turn_error"
+            continue
+
+        text = getattr(result, "text", "")
+        inbox.mark_done(message.id, str(text or ""))
+        stats.turns_completed += 1
+        stats.last_message_id = message.id
+        last_activity = time.monotonic()
+        log(
+            f"[ac] turn#{stats.turns_completed} done msg={message.id} "
+            f"chars={len(str(text or ''))}"
+        )
+        if on_turn_done is not None:
+            on_turn_done(stats, message)
+        if max_turns and stats.turns_completed >= max_turns:
+            return 0, stats.turns_completed, "max_turns"
+
+
+def _driver_runner(session_id: str, turn_timeout: float, verbose: bool) -> Runner:
+    def run(text: str) -> Any:
+        on_event = None
+        if verbose:
+
+            def on_event(event: dict[str, Any]) -> None:  # noqa: F811
+                for line in format_event(event):
+                    print(line, file=sys.stderr, flush=True)
+
+        return run_agent(text, session_id=session_id, timeout=turn_timeout, on_event=on_event)
+
+    return run
+
+
+def main(job_id: str) -> int:
+    job = Job(job_id)
+    meta = job.read_meta()
+    if meta.get("kind") != "serve":
+        print(f"[ac] job {job_id} 不是 serve 驱动", file=sys.stderr)
+        return 2
+    session_id = str(meta.get("session_id") or "")
+    if not session_id:
+        job.update(status="failed", exit_code=2, last_error="serve job 缺少 session_id")
+        return 2
+
+    turn_timeout = float(meta.get("turn_timeout") or 0)
+    idle_timeout = float(meta.get("idle_timeout") or 0)
+    max_turns = int(meta.get("max_turns") or 0)
+    stop_on_error = bool(meta.get("stop_on_error"))
+    verbose = bool(meta.get("verbose"))
+
+    # 幂等：会话记录应已由 ac serve 创建；这里兜底并校验绑定。
+    prepare_session(session_id, store=None)
+
+    stopping = {"value": False}
+
+    def handle_signal(signum: int, _frame: Any) -> None:
+        stopping["value"] = True
+        print(f"[ac] 收到信号 {signum}，当前轮结束后退出", file=sys.stderr, flush=True)
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    job.update(
+        status="running",
+        pid=os.getpid(),
+        kind="serve",
+        started_at=meta.get("started_at") or now_iso(),
+        started_ts=meta.get("started_ts") or time.time(),
+        ended_at=None,
+        last_error="",
+    )
+    print(
+        f"[ac] serve start session={session_id} job={job_id} "
+        f"idle_timeout={idle_timeout or 'off'} max_turns={max_turns or 'off'}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    stats = DriveStats()
+
+    def persist_turn(current: DriveStats, message: InboxMessage) -> None:
+        job.update(
+            turns_completed=current.turns_completed,
+            turns_failed=current.turns_failed,
+            last_message_id=current.last_message_id,
+            last_activity_at=now_iso(),
+            last_activity_ts=time.time(),
+        )
+
+    try:
+        with driver_lock(session_id):
+            code, turns, reason = drive(
+                session_id,
+                _driver_runner(session_id, turn_timeout, verbose),
+                idle_timeout=idle_timeout,
+                max_turns=max_turns,
+                stop_on_error=stop_on_error,
+                should_stop=lambda: stopping["value"],
+                log=lambda line: print(line, file=sys.stderr, flush=True),
+                on_turn_done=persist_turn,
+            )
+    except Exception as exc:  # noqa: BLE001 - 驱动异常必须落 job 终态
+        job.update(
+            status="failed",
+            exit_code=1,
+            ended_at=now_iso(),
+            ended_ts=time.time(),
+            last_error=str(exc)[:2000],
+        )
+        print(f"[ac] serve failed: {exc}", file=sys.stderr, flush=True)
+        return 1
+
+    final = job.update(
+        status="interrupted" if reason == "stopped" else "done",
+        exit_code=code,
+        ended_at=now_iso(),
+        ended_ts=time.time(),
+        turns_completed=turns,
+        last_error="" if code == 0 else "stopped by signal",
+    )
+    print(
+        f"[ac] serve end session={session_id} reason={reason} turns={turns} "
+        f"status={final.get('status')}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return code
+
+
+def run_foreground(
+    session_id: str,
+    *,
+    idle_timeout: float = 3600,
+    max_turns: int = 0,
+    stop_on_error: bool = False,
+    turn_timeout: float = 0,
+    verbose: bool = False,
+) -> int:
+    """前台运行驱动（``ac serve --foreground``，调试用）。"""
+
+    prepare_session(session_id)
+    stopping = {"value": False}
+
+    def handle_signal(signum: int, _frame: Any) -> None:
+        stopping["value"] = True
+        print(f"[ac] 收到信号 {signum}，当前轮结束后退出", file=sys.stderr, flush=True)
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+    print(
+        f"[ac] serve start (foreground) session={session_id} "
+        f"idle_timeout={idle_timeout or 'off'} max_turns={max_turns or 'off'}",
+        file=sys.stderr,
+        flush=True,
+    )
+    with driver_lock(session_id):
+        code, turns, reason = drive(
+            session_id,
+            _driver_runner(session_id, turn_timeout, verbose),
+            idle_timeout=idle_timeout,
+            max_turns=max_turns,
+            stop_on_error=stop_on_error,
+            should_stop=lambda: stopping["value"],
+            log=lambda line: print(line, file=sys.stderr, flush=True),
+        )
+    print(
+        f"[ac] serve end session={session_id} reason={reason} turns={turns}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return code
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        print("usage: python -m agent_call.driver <job_id>", file=sys.stderr)
+        raise SystemExit(2)
+    raise SystemExit(main(sys.argv[1]))

@@ -213,6 +213,74 @@ def _spawn_worker(job: Job, prompt: str) -> int:
     return proc.pid
 
 
+def create_driver_job(
+    *,
+    session_id: str,
+    backend: str,
+    model: str,
+    cwd: str,
+    server_url: str,
+    idle_timeout: float = 3600,
+    max_turns: int = 0,
+    stop_on_error: bool = False,
+    turn_timeout: float = 0,
+    verbose: bool = False,
+    root: Path | None = None,
+) -> Job:
+    """创建常驻会话驱动 job（``ac serve`` 的后台形态）。"""
+
+    job = Job(new_job_id(), root)
+    started = now_iso()
+    meta = {
+        "job_id": job.job_id,
+        "kind": "serve",
+        "session_id": session_id,
+        "backend": backend,
+        "model": model,
+        "cwd": cwd,
+        "server_url": server_url,
+        "idle_timeout": idle_timeout,
+        "max_turns": max_turns,
+        "stop_on_error": stop_on_error,
+        "turn_timeout": turn_timeout,
+        "verbose": verbose,
+        "pid": None,
+        "status": "queued",
+        "exit_code": None,
+        "started_at": started,
+        "started_ts": time.time(),
+        "ended_at": None,
+        "turns_completed": 0,
+        "turns_failed": 0,
+        "last_error": "",
+    }
+    job.dir.mkdir(parents=True, exist_ok=True)
+    job._write_meta(meta)
+    pid = _spawn_driver(job)
+    job.update(pid=pid)
+    return job
+
+
+def _spawn_driver(job: Job) -> int:
+    job.dir.mkdir(parents=True, exist_ok=True)
+    log = job.log_path.open("ab", buffering=0)
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "agent_call.driver", job.job_id],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            cwd=str(Path.home()),
+            close_fds=True,
+            env=os.environ.copy(),
+        )
+    except Exception:
+        log.close()
+        raise
+    log.close()
+    return proc.pid
+
+
 # ---- 重试 ----
 
 

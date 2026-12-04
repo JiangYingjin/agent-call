@@ -70,6 +70,37 @@ ac stop <job>                  # SIGTERM，必要时 SIGKILL
 
 没有 `-s/--session` 且没有 `AC_SESSION_ID` 时，`ac` 自动创建新的外层会话。`-s` 优先于环境变量；二者同时存在但不一致时会报错。同一编排任务必须使用同一个 `AC_STATE_DB`，否则外层 ID 找不到原来的后端映射，会被当作新会话。
 
+## 会话队列（serve / send / inbox）
+
+同一个外层会话可以由一个常驻驱动按序消费消息：**当前轮结束后才取下一条，运行中追加的消息不会打断当前轮**。队列在 `ac` 层实现，Kilo / OpenCode / Codex / ZCode 行为一致。
+
+```bash
+# 1. 初始化会话并拉起常驻驱动（后台 job，立即返回）
+ac serve -s task1 -b zcode --cwd ~/.agents --idle-timeout 3600
+
+# 2. 投递消息；驱动忙时自动排队，不打断当前轮
+ac send -s task1 "第一步：跑完整实验"
+ac send -s task1 --wait "第二步：基于上一步结果写报告"   # 等这条执行完并输出结果
+
+# 3. 查看队列与结果
+ac inbox -s task1
+ac inbox -s task1 --json
+ac log <serve-job> -f
+```
+
+要点：
+
+- `ac send` 在无驱动时自动拉起（会话必须已由 `ac serve` 初始化）；`--no-start` 关闭自动拉起。
+- 驱动每轮仍走 `run_agent`，复用同一后端会话 ID，因此上下文连续；ZCode 桌面端仍能看到该会话。
+- 一个会话同时只有一个驱动（独立文件锁）；重复 `ac serve` 会报错。
+- `--idle-timeout` 默认 3600 秒，0 表示常驻；`--max-turns` 限制处理轮数；`--stop-on-error` 遇错停止。
+- 驱动异常退出时，执行中的消息标记 `failed`，**不自动重跑**（避免重复副作用）；`ac requeue <msg>` 可重新入队。
+- `ac stop <serve-job>` 向驱动发 SIGTERM；当前轮超过 10 秒宽限会被 SIGKILL，未结算消息按上一条处理。
+- 消息存在 `AC_STATE_DB` 的 `session_input` 表；驱动锁在数据库同级的 `drivers/` 目录。
+- ZCode 自带的 "运行中输入排队" 由桌面客户端负责 drain；`ac serve` 不依赖它，因此无头会话同样可用。
+
+与 `ac bg` 的分工：`ac bg` 是一次性委派（一轮一个 job）；`ac serve + ac send` 是同会话连续多轮，适合长任务中途追加指令。
+
 ## 配置
 
 | 变量 | 默认值 | 说明 |

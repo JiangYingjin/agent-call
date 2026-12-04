@@ -13,7 +13,7 @@ from typing import Any
 from .backends import EventCallback, KiloBackend, OpenCodeBackend
 from .codex_backend import CodexBackend
 from .observability import log_path_for_run_id, make_run_id
-from .store import SessionStore
+from .store import SessionRecord, SessionStore
 from .zcode_backend import ZCodeBackend
 
 DEFAULT_BACKEND = "opencode"
@@ -73,39 +73,15 @@ def run_agent(
     with store.lock(conversation_id):
         record = store.get(conversation_id)
         try:
-            if record is None:
-                backend_name = backend or os.environ.get("AC_BACKEND", DEFAULT_BACKEND)
-                model_name = _normalize_model(
-                    model or _default_model(backend_name),
-                    backend_name,
-                )
-                cwd_name = _resolve_cwd(cwd, None, backend_name)
-                server = _resolve_server(backend_name, server_url, None)
-                record = store.create(
-                    conversation_id,
-                    backend=backend_name,
-                    cwd=cwd_name,
-                    model=model_name,
-                    server_url=server,
-                )
-            else:
-                if backend and backend != record.backend:
-                    raise ValueError(
-                        f"会话已绑定 backend={record.backend}，不能改为 {backend}；请创建新会话"
-                    )
-                if model and _normalize_model(model, record.backend) != record.model:
-                    raise ValueError(
-                        f"会话已绑定 model={record.model}，不能改为 {_normalize_model(model, record.backend)}；请创建新会话"
-                    )
-                if cwd and _resolve_cwd(cwd, None, record.backend) != record.cwd:
-                    raise ValueError(
-                        f"会话已绑定 cwd={record.cwd}，不能改为 {_resolve_cwd(cwd, None, record.backend)}；请创建新会话"
-                    )
-                if server_url and _normalize_server_value(server_url, record.backend) != record.server_url:
-                    raise ValueError(
-                        f"会话已绑定 server={record.server_url}，不能改为 {server_url}；请创建新会话"
-                    )
-
+            record = _ensure_record(
+                store,
+                conversation_id,
+                backend=backend,
+                model=model,
+                cwd=cwd,
+                server_url=server_url,
+                record=record,
+            )
             store.update(conversation_id, status="running", last_error="")
             backend_impl = BACKENDS.get(record.backend)
             if backend_impl is None:
@@ -148,6 +124,89 @@ def run_agent(
         text=result.text,
         events=result.events,
     )
+
+
+def prepare_session(
+    session_id: str | None,
+    *,
+    backend: str | None = None,
+    model: str | None = None,
+    cwd: str | None = None,
+    server_url: str | None = None,
+    store: SessionStore | None = None,
+) -> SessionRecord:
+    """创建或校验会话记录，不执行任何回合。
+
+    供 ``ac serve`` 在拉起常驻驱动前使用：先把 backend/cwd/model 绑定
+    固定下来，之后 ``ac send`` 只投递消息，不会因为不同调用方传入不同
+    参数而改变会话。
+    """
+
+    store = store or SessionStore()
+    conversation_id = _resolve_session_id(session_id)
+    _validate_id(conversation_id)
+    with store.lock(conversation_id):
+        record = store.get(conversation_id)
+        created = record is None
+        record = _ensure_record(
+            store,
+            conversation_id,
+            backend=backend,
+            model=model,
+            cwd=cwd,
+            server_url=server_url,
+            record=record,
+        )
+        if created:
+            record = store.update(conversation_id, status="ready", last_error="")
+    return record
+
+
+def _ensure_record(
+    store: SessionStore,
+    conversation_id: str,
+    *,
+    backend: str | None,
+    model: str | None,
+    cwd: str | None,
+    server_url: str | None,
+    record: SessionRecord | None,
+) -> SessionRecord:
+    """在已持有会话锁的前提下，创建记录或校验既有绑定。"""
+
+    if record is None:
+        backend_name = backend or os.environ.get("AC_BACKEND", DEFAULT_BACKEND)
+        model_name = _normalize_model(
+            model or _default_model(backend_name),
+            backend_name,
+        )
+        cwd_name = _resolve_cwd(cwd, None, backend_name)
+        server = _resolve_server(backend_name, server_url, None)
+        return store.create(
+            conversation_id,
+            backend=backend_name,
+            cwd=cwd_name,
+            model=model_name,
+            server_url=server,
+        )
+
+    if backend and backend != record.backend:
+        raise ValueError(
+            f"会话已绑定 backend={record.backend}，不能改为 {backend}；请创建新会话"
+        )
+    if model and _normalize_model(model, record.backend) != record.model:
+        raise ValueError(
+            f"会话已绑定 model={record.model}，不能改为 {_normalize_model(model, record.backend)}；请创建新会话"
+        )
+    if cwd and _resolve_cwd(cwd, None, record.backend) != record.cwd:
+        raise ValueError(
+            f"会话已绑定 cwd={record.cwd}，不能改为 {_resolve_cwd(cwd, None, record.backend)}；请创建新会话"
+        )
+    if server_url and _normalize_server_value(server_url, record.backend) != record.server_url:
+        raise ValueError(
+            f"会话已绑定 server={record.server_url}，不能改为 {server_url}；请创建新会话"
+        )
+    return record
 
 
 class Agent:
