@@ -15,6 +15,7 @@ from dataclasses import replace
 from typing import Any
 
 from .config import load_config
+from .continuation import DEFAULT_HANDOFF_TOKENS, continue_session
 from .events import format_event
 from .handoff import (
     CONTINUE,
@@ -63,6 +64,8 @@ CONTROL_COMMANDS = (
     "handoff",
     "interrupt",
     "steer",
+    "continue",
+    "next",
 )
 DEFAULT_BACKEND = "opencode"
 
@@ -342,6 +345,8 @@ def _run_control_command(command: str, rest: list[str]) -> int:
         return _cmd_should_handoff(args)
     if command == "handoff":
         return _cmd_handoff(args)
+    if command in ("continue", "next"):
+        return _cmd_continue(args)
     raise ValueError(f"未知子命令：{command}")
 
 
@@ -470,6 +475,30 @@ def _control_parser(command: str) -> argparse.ArgumentParser:
         parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
         parser.add_argument("--intent", help="INTENT 绝对路径")
         parser.add_argument("--handoff-doc", help="HANDOFF 绝对路径")
+        parser.add_argument("--json", action="store_true")
+        return parser
+    if command in ("continue", "next"):
+        parser = argparse.ArgumentParser(
+            prog="ac continue",
+            description="任务未完成时继续：ac 决定同会话还是新会话，并启动下一次执行",
+        )
+        parser.add_argument("instruction", nargs="?", help="下一步指令；省略时从 stdin 读取")
+        parser.add_argument("-s", "--session", dest="session_id", required=True)
+        parser.add_argument(
+            "--handoff-tokens",
+            type=int,
+            default=DEFAULT_HANDOFF_TOKENS,
+            help=f"上下文超过多少 token 时切换新会话（默认 {DEFAULT_HANDOFF_TOKENS}；0 关闭）",
+        )
+        parser.add_argument("--intent", help="切换新会话时要求读取的 INTENT 绝对路径")
+        parser.add_argument("--handoff-doc", help="切换新会话时要求读取的 HANDOFF 绝对路径")
+        parser.add_argument("--price-mode", default=None)
+        parser.add_argument(
+            "--timeout",
+            type=float,
+            default=DEFAULT_TIMEOUT,
+            help="zusage/zhandoff 观测超时秒数",
+        )
         parser.add_argument("--json", action="store_true")
         return parser
     raise ValueError(f"未知子命令：{command}")
@@ -973,6 +1002,47 @@ def _cmd_requeue(args: argparse.Namespace) -> int:
         print(json.dumps({"id": message.id, "seq": message.seq, "status": message.status}))
     else:
         print(f"[ac] requeued msg={message.id} seq={message.seq}")
+    return 0
+
+
+def _cmd_continue(args: argparse.Namespace) -> int:
+    instruction = args.instruction
+    if instruction is None:
+        if sys.stdin.isatty():
+            raise ValueError("缺少下一步指令；请直接传入或通过 stdin 管道输入")
+        instruction = sys.stdin.read()
+    if not instruction.strip():
+        raise ValueError("下一步指令不能为空")
+
+    store = SessionStore()
+    record = store.get(args.session_id)
+    if record is None:
+        raise ValueError(f"会话不存在：{args.session_id}")
+    outcome = continue_session(
+        record,
+        instruction,
+        store=store,
+        handoff_tokens=args.handoff_tokens,
+        intent_path=args.intent,
+        handoff_doc=args.handoff_doc,
+        timeout=args.timeout,
+        price_mode=args.price_mode,
+    )
+    if args.json:
+        print(json.dumps(outcome.to_dict(), ensure_ascii=False, indent=2))
+        return 0
+    print(
+        f"[ac] continue session={outcome.session_id} "
+        f"action={outcome.action} job={outcome.job_id}"
+    )
+    if outcome.context is not None:
+        print(
+            f"[ac] context={outcome.context} "
+            f"hard_guard={outcome.hard_guard} threshold={outcome.handoff_tokens}"
+        )
+    if outcome.action == "handoff":
+        print(f"[ac] handoff {outcome.requested_session_id} -> {outcome.session_id}")
+    print(f"[ac] job: {outcome.job_id}")
     return 0
 
 

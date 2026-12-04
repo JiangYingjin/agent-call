@@ -374,6 +374,68 @@ def build_handoff_prompt(
     return "\n".join(lines)
 
 
+def build_continue_prompt(
+    *,
+    old_session_id: str,
+    new_session_id: str,
+    instruction: str,
+    context: int | None = None,
+    hard_guard: int | None = None,
+    handoff_tokens: int | None = None,
+    intent_path: str | None = None,
+    handoff_doc: str | None = None,
+) -> str:
+    """``ac continue`` 切换新会话时的首条 prompt（不含轮次/计数）。"""
+
+    lines = [
+        f"[ac continue] 会话 {old_session_id} 的上下文已切换到本会话 {new_session_id}。",
+        "",
+    ]
+    if context is not None:
+        detail = f"上一会话上下文 C={context}"
+        if hard_guard is not None:
+            detail += f"，硬护栏 {hard_guard}"
+        if handoff_tokens:
+            detail += f"，切换阈值 {handoff_tokens}"
+        lines.extend([detail, ""])
+
+    documents = []
+    if intent_path:
+        documents.append(f"- INTENT：{intent_path}")
+    if handoff_doc:
+        documents.append(f"- HANDOFF：{handoff_doc}")
+    if documents:
+        lines.append("先读以下交接文件（绝对路径，不要全库搜索）：")
+        lines.extend(documents)
+        lines.append("")
+        lines.append("然后复述当前目标、已完成、禁改范围与下一步，并继续执行。")
+    else:
+        lines.append("没有提供交接文件路径；请先确认当前目标与已完成状态，然后继续执行。")
+    lines.extend(["", f"下一步：{instruction}"])
+    return "\n".join(lines)
+
+
+def measure_context(
+    backend_session_id: str,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    price_mode: str | None = None,
+) -> dict[str, Any]:
+    """读取当前上下文 C 与硬护栏，供 ``ac continue`` 路由使用。"""
+
+    binary, overridden = _binary_info("zhandoff", "AC_ZHANDOFF_BIN")
+    payload = _run_zhandoff(
+        backend_session_id,
+        remaining_turns=2,
+        timeout=timeout,
+        price_mode=price_mode,
+        binary=binary,
+    )
+    payload["zhandoff_bin"] = binary
+    payload["zhandoff_overridden"] = overridden
+    return payload
+
+
 def perform_handoff(
     record: SessionRecord,
     decision: HandoffDecision,

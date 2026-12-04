@@ -146,6 +146,23 @@ handoff 执行语义：
 
 `AC_ZHANDOFF_BIN=/path/to/fake` 可替换观测命令用于测试；决策的 `--json`、驱动日志、`ac inbox` 审计和交接提示都会记录观测来源，覆盖默认 zhandoff 时明确标注「可能是测试替身，C/q/h 不代表真实会话」，避免把模拟数字写进交接记录。单次观测默认超时 5 秒，`--handoff-timeout` 可调。
 
+## 任务内继续（ac continue / next）
+
+模型在目标/长任务模式下，按 INTENT 的验收标准判断“还没结束”，就调用一次：
+
+```bash
+ac continue -s task1 "<下一步指令>" [--handoff-tokens 400000] \
+  [--intent .../INTENT.md] [--handoff-doc .../HANDOFF.md] [--json]
+ac next ...   # 别名
+```
+
+- 不调用 `ac continue` 就表示停止；**没有轮次/计数**，停止条件是验收通过、阻塞或人工停止。
+- ac 按当前上下文 C 决定同会话还是新会话：`C ≥ 400000`（默认）或 `≥ 629K` 硬护栏且 ZCode → 新会话 `<session>-N`，交接 prompt 引用 INTENT/HANDOFF 并包含下一步；否则同会话。
+- 用现有后台 job 执行下一次单次调用，立即返回 job id；**不支持 `--wait`**（下一次执行会等当前回合释放会话锁）。
+- 同会话不需要更新 HANDOFF；新会话由交接 prompt 自动引用 INTENT/HANDOFF。
+- 非 ZCode/观测失败降级同会话；已 `handoff` 会话或存在 live `serve` 驱动时会拒绝。
+- 目标模式链不要用 `ac serve` 当入口；serve 只负责外部消息队列。跨会话棒次接力仍用 `agent-call-intent.sh --relay`。
+
 ## 配置
 
 | 变量 | 默认值 | 说明 |
