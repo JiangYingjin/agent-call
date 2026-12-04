@@ -54,6 +54,16 @@ class KiloBackend:
         # Kilo 的 systemd 服务默认密码是 kilo；使用独立变量，避免当前
         # 交互式 Kilo 客户端注入的同名变量污染 headless 调用。
         self.password = os.environ.get("AC_KILO_PASSWORD", "kilo")
+        self._process: subprocess.Popen[str] | None = None
+
+    def interrupt(self) -> bool:
+        """终止 kilo 子进程；由 runtime 的中断 watchdog 调用。"""
+
+        process = self._process
+        if process is None or process.poll() is not None:
+            return False
+        _terminate(process)
+        return True
 
     def run(
         self,
@@ -108,6 +118,7 @@ class KiloBackend:
         except OSError as exc:
             raise BackendError(f"无法启动 kilo：{exc}") from exc
         assert process.stdout is not None and process.stderr is not None
+        self._process = process
 
         stderr_parts: list[str] = []
         stderr_thread = threading.Thread(
@@ -149,6 +160,7 @@ class KiloBackend:
         finally:
             if timer is not None:
                 timer.cancel()
+            self._process = None
             stderr_thread.join(timeout=2)
 
         stderr = "".join(stderr_parts).strip()
@@ -167,6 +179,33 @@ class OpenCodeBackend:
         self.username = read_credential("opencode/web/username", "OPENCODE_SERVER_USERNAME") or "opencode"
         self.password = read_credential("opencode/web/password", "OPENCODE_SERVER_PASSWORD")
         self._api_generation: int | None = None
+        self._active_session_id = ""
+
+    def interrupt(self) -> bool:
+        """中断服务端正在执行的回合；v2 用原生 interrupt 端点。
+
+        v1 没有稳定的中断接口，返回 False，由调用方决定降级策略。
+        """
+
+        session_id = self._active_session_id
+        if not session_id:
+            return False
+        if self._generation() == 2:
+            self._request_empty(
+                f"/api/session/{quote(session_id, safe='')}/interrupt",
+                method="POST",
+                timeout=10,
+            )
+            return True
+        try:
+            self._request_empty(
+                f"/session/{quote(session_id, safe='')}/abort",
+                method="POST",
+                timeout=10,
+            )
+            return True
+        except BackendError:
+            return False
 
     def run(
         self,
@@ -177,6 +216,7 @@ class OpenCodeBackend:
         model: str,
         on_event: EventCallback | None = None,
     ) -> BackendResult:
+        self._active_session_id = backend_session_id or ""
         if self._generation() == 2:
             return self._run_v2(
                 prompt,
@@ -195,6 +235,7 @@ class OpenCodeBackend:
             session_id = str(created.get("id") or "")
             if not session_id:
                 raise BackendError("OpenCode 创建 session 后没有返回 id")
+        self._active_session_id = session_id
 
         payload: dict[str, Any] = {"parts": [{"type": "text", "text": prompt}]}
         if "/" in model:
@@ -287,7 +328,8 @@ class OpenCodeBackend:
             session_id = str(((created.get("data") or {}).get("id")) or "")
             if not session_id:
                 raise BackendError("OpenCode 创建 session 后没有返回 id")
-        elif model_ref:
+        self._active_session_id = session_id
+        if model_ref and backend_session_id:
             try:
                 self._request(
                     f"/api/session/{quote(session_id, safe='')}/model",
@@ -391,14 +433,14 @@ class OpenCodeBackend:
         )
         return BackendResult("".join(texts), session_id, events=events)
 
-    def _request_empty(self, path: str, *, method: str) -> None:
+    def _request_empty(self, path: str, *, method: str, timeout: float | None = None) -> None:
         request = Request(
             self.server_url + path,
             headers=self._auth_headers(),
             method=method,
         )
         try:
-            with urlopen(request, timeout=self.timeout) as response:
+            with urlopen(request, timeout=timeout or self.timeout) as response:
                 response.read()
         except HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:500]

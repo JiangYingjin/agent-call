@@ -1,12 +1,16 @@
+import sqlite3
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from agent_call.inbox import (
+    CANCELLED,
     DONE,
     FAILED,
+    INTERRUPTED,
     PENDING,
     RUNNING,
+    STEER,
     SessionInbox,
     driver_alive,
     driver_lock,
@@ -91,6 +95,70 @@ class InboxTests(unittest.TestCase):
         self.assertEqual([item.id for item in listed], [pending.id, listed[1].id])
         only_done = self.inbox.list("s1", statuses=("done",))
         self.assertEqual(len(only_done), 3)
+
+    def test_steer_message_jumps_ahead_of_normal_pending(self):
+        first = self.inbox.enqueue("s1", "普通一")
+        second = self.inbox.enqueue("s1", "普通二")
+        steer = self.inbox.enqueue("s1", "插队", kind=STEER)
+        self.assertEqual(steer.kind, STEER)
+        self.assertGreater(steer.priority, second.priority)
+
+        self.assertEqual(self.inbox.next_pending("s1").id, steer.id)
+        self.assertTrue(self.inbox.mark_running(steer.id))
+        self.assertEqual(self.inbox.next_pending("s1").id, first.id)
+
+    def test_interrupted_is_terminal_and_requeueable(self):
+        message = self.inbox.enqueue("s1", "long")
+        self.inbox.mark_running(message.id)
+        self.inbox.mark_interrupted(message.id, "用户中断")
+        stored = self.inbox.get(message.id)
+        self.assertEqual(stored.status, INTERRUPTED)
+        self.assertEqual(stored.error, "用户中断")
+        again = self.inbox.requeue(message.id)
+        self.assertEqual(again.status, PENDING)
+
+    def test_cancel_pending_only_touches_pending(self):
+        pending = self.inbox.enqueue("s1", "排队")
+        running = self.inbox.enqueue("s1", "执行中")
+        self.inbox.mark_running(running.id)
+        cancelled = self.inbox.cancel_pending("s1")
+        self.assertEqual(cancelled, 1)
+        self.assertEqual(self.inbox.get(pending.id).status, CANCELLED)
+        self.assertEqual(self.inbox.get(running.id).status, RUNNING)
+
+    def test_migrates_legacy_table(self):
+        legacy = Path(self._tmp.name) / "legacy.db"
+        connection = sqlite3.connect(legacy)
+        connection.execute(
+            """
+            CREATE TABLE session_input (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                ended_at TEXT,
+                result_text TEXT,
+                error TEXT,
+                job_id TEXT
+            )
+            """
+        )
+        connection.execute(
+            "INSERT INTO session_input VALUES "
+            "('msg_old', 's1', 1, '老消息', 'pending', '2026-01-01T00:00:00Z', "
+            "NULL, NULL, NULL, NULL, NULL)"
+        )
+        connection.commit()
+        connection.close()
+
+        migrated = SessionInbox(legacy)
+        message = migrated.next_pending("s1")
+        self.assertEqual(message.text, "老消息")
+        self.assertEqual(message.kind, "normal")
+        self.assertEqual(message.priority, 0)
 
     def test_driver_lock_is_exclusive(self):
         with driver_lock("s1", db_path=self.db):

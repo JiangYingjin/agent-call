@@ -59,20 +59,21 @@ ac log <job>                   # 输出日志
 ac log <job> -f                # 跟随到结束
 ac wait <job>                  # 阻塞等待；退出码 = worker 真实退出码
 ac stop <job>                  # SIGTERM，必要时 SIGKILL
+ac interrupt -s <session>      # 中断正在跑的 bg 回合（job -> interrupted, exit 130）
 ```
 
 - job 目录：`~/.local/state/agent-call/jobs/<job_id>/`，含 `meta.json`、`output.log`、成功时的 `result.json`。
 - `meta.json` 只记 `prompt_sha256`，不存明文 prompt。
 - 同一 session 的 job 串行（复用会话锁），不同 session 可并行。
 - `--retry N`：只重试可重试错误（流式中断、超时、连接失败）；每次尝试写入 `attempts`。中断前已有部分输出时会切换会话（记为 `session_switched_to`）。
-- `ac stop` 会结束本地 worker；ZCode core 里已经开始的回合可能还会短暂运行。
+- `ac stop <job>` 是进程级停止（本地 worker 结束，远端回合可能短暂继续）；要按后端原生语义停当前回合用 `ac interrupt -s <session>`，job 会记为 `interrupted`、exit 130。
 - prompt 恰好是子命令词（`jobs`/`status`/…）时，用 `ac -- "jobs"` 强制按 prompt 处理。
 
 没有 `-s/--session` 且没有 `AC_SESSION_ID` 时，`ac` 自动创建新的外层会话。`-s` 优先于环境变量；二者同时存在但不一致时会报错。同一编排任务必须使用同一个 `AC_STATE_DB`，否则外层 ID 找不到原来的后端映射，会被当作新会话。
 
-## 会话队列（serve / send / inbox）
+## 会话队列（serve / send / inbox / interrupt / steer / stop -s）
 
-同一个外层会话可以由一个常驻驱动按序消费消息：**当前轮结束后才取下一条，运行中追加的消息不会打断当前轮**。队列在 `ac` 层实现，Kilo / OpenCode / Codex / ZCode 行为一致。
+同一个外层会话可以由一个常驻驱动按序消费消息：**当前轮结束后才取下一条，运行中追加的消息不会打断当前轮**。需要打断当前轮时用 `ac interrupt`；要"停下当前任务并立刻改指令"用 `ac steer`。队列与控制面在 `ac` 层实现，Kilo / OpenCode / Codex / ZCode 行为一致。
 
 ```bash
 # 1. 初始化会话并拉起常驻驱动（后台 job，立即返回）
@@ -82,7 +83,12 @@ ac serve -s task1 -b zcode --cwd ~/.agents --idle-timeout 3600
 ac send -s task1 "第一步：跑完整实验"
 ac send -s task1 --wait "第二步：基于上一步结果写报告"   # 等这条执行完并输出结果
 
-# 3. 查看队列与结果
+# 3. 打断当前轮 / 插队 / 停止会话
+ac interrupt -s task1                  # 只停当前回合，驱动与队列保留
+ac steer -s task1 "先改成方案 B"       # 中断当前轮，并让这条消息成为下一条
+ac stop -s task1 --discard-pending     # 停驱动并清空排队消息
+
+# 4. 查看队列与结果
 ac inbox -s task1
 ac inbox -s task1 --json
 ac log <serve-job> -f
@@ -95,8 +101,10 @@ ac log <serve-job> -f
 - 一个会话同时只有一个驱动（独立文件锁）；重复 `ac serve` 会报错。
 - `--idle-timeout` 默认 3600 秒，0 表示常驻；`--max-turns` 限制处理轮数；`--stop-on-error` 遇错停止。
 - 驱动异常退出时，执行中的消息标记 `failed`，**不自动重跑**（避免重复副作用）；`ac requeue <msg>` 可重新入队。
-- `ac stop <serve-job>` 向驱动发 SIGTERM；当前轮超过 10 秒宽限会被 SIGKILL，未结算消息按上一条处理。
-- 消息存在 `AC_STATE_DB` 的 `session_input` 表；驱动锁在数据库同级的 `drivers/` 目录。
+- `ac stop <serve-job>` 向驱动发 SIGTERM；当前轮超过 10 秒宽限会被 SIGKILL，未结算消息按上一条处理。按会话停止用 `ac stop -s`，它通过控制面让驱动结算当前轮后退出，pending 默认保留。
+- 被用户中断的消息进入 `interrupted` 终态（不是 `failed`）；`ac steer` 的消息以 `kind=steer`、高优先级排在普通 pending 之前。
+- 消息存在 `AC_STATE_DB` 的 `session_input` 表，中断/停止请求存在同库的 `session_control` 表；驱动锁在数据库同级的 `drivers/` 目录。
+- 中断由执行回合的进程内 watchdog 调后端原生停止完成（ZCode `stopGeneration`、OpenCode `/interrupt`、Codex `turn/interrupt`、Kilo 终止子进程），不依赖驱动 PID，也不留远端孤儿执行。
 - ZCode 自带的 "运行中输入排队" 由桌面客户端负责 drain；`ac serve` 不依赖它，因此无头会话同样可用。
 
 与 `ac bg` 的分工：`ac bg` 是一次性委派（一轮一个 job）；`ac serve + ac send` 是同会话连续多轮，适合长任务中途追加指令。

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import threading
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +13,7 @@ from typing import Any
 
 from .backends import EventCallback, KiloBackend, OpenCodeBackend
 from .codex_backend import CodexBackend
+from .control import SessionControl
 from .observability import log_path_for_run_id, make_run_id
 from .store import SessionRecord, SessionStore
 from .zcode_backend import ZCodeBackend
@@ -39,6 +41,9 @@ class AgentResult:
     server_url: str
     text: str
     events: list[dict[str, Any]]
+    # 本轮执行期间是否真的触发了用户中断请求。部分后端的 stop 是"软停"：
+    # 中断当前步骤后 agent 仍可能补一句收尾文本，调用方不应把它当正常答案。
+    interrupted: bool = False
 
 
 class AgentError(RuntimeError):
@@ -52,6 +57,66 @@ class AgentError(RuntimeError):
         self.retryable = bool(getattr(cause, "retryable", False))
         self.kind = str(getattr(cause, "kind", "error"))
         self.partial = bool(getattr(cause, "partial", False))
+        # 本轮是否收到过用户中断请求（watchdog 实际调用过后端中断）。
+        self.interrupted = False
+
+
+class _InterruptWatchdog(threading.Thread):
+    """在回合执行期间轮询控制面，并触发后端原生中断。
+
+    watchdog 与后端 run 同进程，因此不需要跨进程定位后端会话：后端在
+    创建/恢复会话后把活动 ID 记在实例上，``interrupt()`` 直接用。首轮
+    新会话在 createSession 完成前调用 interrupt 会返回 False，watchdog
+    保持 pending 并在下个 tick 重试。
+    """
+
+    def __init__(
+        self,
+        control: SessionControl,
+        conversation_id: str,
+        backend_runner: Any,
+        *,
+        poll: float = 0.5,
+    ):
+        super().__init__(name="ac-interrupt-watchdog", daemon=True)
+        self._control = control
+        self._conversation_id = conversation_id
+        self._backend = backend_runner
+        self._poll = poll
+        self._stop_event = threading.Event()
+        state = control.state(conversation_id)
+        self._seen_interrupt = state.interrupt_seq
+        self._seen_stop = state.stop_seq
+        self.calls = 0
+        self.handled = False
+        self.error = ""
+
+    def run(self) -> None:
+        while not self._stop_event.wait(self._poll):
+            try:
+                state = self._control.state(self._conversation_id)
+            except Exception:  # noqa: BLE001 - 控制面读取失败不能影响任务
+                continue
+            pending = (
+                state.interrupt_seq > self._seen_interrupt
+                or state.stop_seq > self._seen_stop
+            )
+            if not pending:
+                continue
+            try:
+                handled = bool(self._backend.interrupt())
+            except Exception as exc:  # noqa: BLE001 - 记录后下个 tick 重试
+                self.error = str(exc)
+                handled = False
+            self.calls += 1
+            if handled:
+                self.handled = True
+                self._seen_interrupt = state.interrupt_seq
+                self._seen_stop = state.stop_seq
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self.join(timeout=2)
 
 
 def run_agent(
@@ -65,13 +130,18 @@ def run_agent(
     timeout: float = 0,
     store: SessionStore | None = None,
     on_event: EventCallback | None = None,
+    message_id: str | None = None,
+    control: SessionControl | None = None,
 ) -> AgentResult:
     store = store or SessionStore()
+    control = control or SessionControl(store.db_path)
     conversation_id = _resolve_session_id(session_id)
     _validate_id(conversation_id)
 
     with store.lock(conversation_id):
         record = store.get(conversation_id)
+        watchdog: _InterruptWatchdog | None = None
+        active_id = ""
         try:
             record = _ensure_record(
                 store,
@@ -95,18 +165,30 @@ def run_agent(
             }
             if on_event is not None:
                 run_kwargs["on_event"] = on_event
+            active_id = message_id or f"turn:{os.getpid()}"
+            control.set_active(conversation_id, active_id, os.getpid())
+            watchdog = _InterruptWatchdog(control, conversation_id, backend_runner)
+            watchdog.start()
             result = backend_runner.run(
                 prompt,
                 **run_kwargs,
             )
         except Exception as exc:
+            error = AgentError(conversation_id, exc)
+            if watchdog is not None:
+                error.interrupted = bool(watchdog.handled)
             store.update(
                 conversation_id,
                 status="failed",
                 last_error=str(exc),
                 backend_session_id=getattr(exc, "backend_session_id", None),
             )
-            raise AgentError(conversation_id, exc) from exc
+            raise error from exc
+        finally:
+            if watchdog is not None:
+                watchdog.stop()
+            if active_id:
+                control.clear_active(conversation_id, active_id)
         store.update(
             conversation_id,
             backend_session_id=result.backend_session_id,
@@ -123,6 +205,7 @@ def run_agent(
         server_url=record.server_url,
         text=result.text,
         events=result.events,
+        interrupted=bool(watchdog is not None and watchdog.handled),
     )
 
 

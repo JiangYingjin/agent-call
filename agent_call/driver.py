@@ -18,10 +18,12 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from .control import SessionControl
 from .events import format_event
 from .inbox import (
     DONE,
     FAILED,
+    INTERRUPTED,
     PENDING,
     RUNNING,
     InboxMessage,
@@ -39,8 +41,15 @@ EventSink = Callable[[str], None]
 class DriveStats:
     turns_completed: int = 0
     turns_failed: int = 0
+    turns_interrupted: int = 0
     last_message_id: str | None = None
     session_id: str = ""
+
+    @property
+    def attempts(self) -> int:
+        """已开始的回合数（完成 + 失败 + 中断），用于日志编号。"""
+
+        return self.turns_completed + self.turns_failed + self.turns_interrupted
 
 
 # 边界回调：拿到 (当前会话, 统计, 下一条 pending) 后，返回切换信号或 None。
@@ -65,7 +74,9 @@ def drive(
     on_turn_done: Callable[[DriveStats, InboxMessage], None] | None = None,
     boundary: Boundary | None = None,
     runner_for: Callable[[str], Runner] | None = None,
+    runner_for_message: Callable[[str, InboxMessage], Runner] | None = None,
     on_switch: Callable[[str], None] | None = None,
+    control: SessionControl | None = None,
 ) -> tuple[int, int, str]:
     """消费队列直到空闲超时 / 达到轮次上限 / 收到停止信号。
 
@@ -78,7 +89,17 @@ def drive(
     """
 
     inbox = inbox or SessionInbox()
+    control = control or SessionControl(inbox.db_path)
     stopping = should_stop or (lambda: False)
+    # 每个会话第一次被驱动时记下 stop_seq 基线：迟到的停止请求（例如上一个
+    # 驱动已经退出的遗留值）不会误停新驱动。
+    stop_baselines: dict[str, int] = {}
+
+    def stop_requested(current: str) -> bool:
+        if current not in stop_baselines:
+            stop_baselines[current] = control.state(current).stop_seq
+        return control.state(current).stop_seq > stop_baselines[current]
+
     stale = inbox.fail_stale_running(
         session_id, reason="驱动上次退出时该消息仍在执行；未自动重跑，请用 ac requeue"
     )
@@ -90,6 +111,8 @@ def drive(
     while True:
         if stopping():
             return 143, stats.turns_completed, "stopped"
+        if stop_requested(session_id):
+            return 143, stats.turns_completed, "stop_requested"
         message = inbox.next_pending(session_id)
         if message is None:
             if max_turns and stats.turns_completed >= max_turns:
@@ -120,26 +143,66 @@ def drive(
                 )
                 continue
 
+        # 在标记 running 之前取基线：中断请求只有在“本轮开始后”才归属本轮。
+        turn_baseline = control.state(session_id)
         if not inbox.mark_running(message.id):
             # 另一路径抢先处理了同一条（正常不会发生），跳过。
             continue
+        control.set_active(session_id, message.id, os.getpid())
         log(
-            f"[ac] turn#{stats.turns_completed + 1} start seq={message.seq} "
-            f"msg={message.id} chars={len(message.text)}"
+            f"[ac] turn#{stats.attempts + 1} start seq={message.seq} "
+            f"msg={message.id} kind={message.kind} chars={len(message.text)}"
         )
         try:
-            result = runner(message.text)
+            turn_runner = (
+                runner_for_message(session_id, message)
+                if runner_for_message is not None
+                else runner
+            )
+            result = turn_runner(message.text)
         except BaseException as exc:  # noqa: BLE001 - 必须落消息终态
+            state = control.state(session_id)
             error = f"{type(exc).__name__}: {exc}"
+            if control.interrupted_since(
+                state, turn_baseline, message.id
+            ) or getattr(exc, "interrupted", False):
+                inbox.mark_interrupted(message.id, error)
+                stats.turns_interrupted += 1
+                stats.last_message_id = message.id
+                last_activity = time.monotonic()
+                log(
+                    f"[ac] turn#{stats.attempts} interrupted "
+                    f"msg={message.id} reason={state.interrupt_reason}: {error}"
+                )
+                if on_turn_done is not None:
+                    on_turn_done(stats, message)
+                continue
             inbox.mark_failed(message.id, error)
             stats.turns_failed += 1
             stats.last_message_id = message.id
             last_activity = time.monotonic()
-            log(f"[ac] turn#{stats.turns_completed + 1} failed msg={message.id}: {error}")
+            log(f"[ac] turn#{stats.attempts} failed msg={message.id}: {error}")
             if on_turn_done is not None:
                 on_turn_done(stats, message)
             if stop_on_error:
                 return 1, stats.turns_completed, "turn_error"
+            continue
+        finally:
+            control.clear_active(session_id, message.id)
+
+        if getattr(result, "interrupted", False):
+            # 后端软停：中断了当前步骤，却仍返回了一句收尾文本。用户意图
+            # 是停掉这一轮，不能把收尾文本当正常答案写进队列结果。
+            inbox.mark_interrupted(message.id, "用户中断（已丢弃后端收尾文本）")
+            stats.turns_interrupted += 1
+            stats.last_message_id = message.id
+            last_activity = time.monotonic()
+            log(
+                f"[ac] turn#{stats.attempts} interrupted msg={message.id} "
+                "(backend returned trailing text after stop)"
+            )
+            if on_turn_done is not None:
+                on_turn_done(stats, message)
             continue
 
         text = getattr(result, "text", "")
@@ -148,7 +211,7 @@ def drive(
         stats.last_message_id = message.id
         last_activity = time.monotonic()
         log(
-            f"[ac] turn#{stats.turns_completed} done msg={message.id} "
+            f"[ac] turn#{stats.attempts} done msg={message.id} "
             f"chars={len(str(text or ''))}"
         )
         if on_turn_done is not None:
@@ -157,7 +220,9 @@ def drive(
             return 0, stats.turns_completed, "max_turns"
 
 
-def _driver_runner(session_id: str, turn_timeout: float, verbose: bool) -> Runner:
+def _driver_runner(
+    session_id: str, turn_timeout: float, verbose: bool, message_id: str = ""
+) -> Runner:
     def run(text: str) -> Any:
         on_event = None
         if verbose:
@@ -166,7 +231,13 @@ def _driver_runner(session_id: str, turn_timeout: float, verbose: bool) -> Runne
                 for line in format_event(event):
                     print(line, file=sys.stderr, flush=True)
 
-        return run_agent(text, session_id=session_id, timeout=turn_timeout, on_event=on_event)
+        return run_agent(
+            text,
+            session_id=session_id,
+            timeout=turn_timeout,
+            on_event=on_event,
+            message_id=message_id or None,
+        )
 
     return run
 
@@ -242,12 +313,14 @@ def main(job_id: str) -> int:
         job.update(
             turns_completed=current.turns_completed,
             turns_failed=current.turns_failed,
+            turns_interrupted=current.turns_interrupted,
             last_message_id=current.last_message_id,
             current_session_id=current.session_id,
             last_activity_at=now_iso(),
             last_activity_ts=time.time(),
         )
 
+    control = SessionControl()
     try:
         with ExitStack() as stack:
             stack.enter_context(driver_lock(session_id))
@@ -264,9 +337,13 @@ def main(job_id: str) -> int:
                 runner_for=lambda current: _driver_runner(
                     current, turn_timeout, verbose
                 ),
+                runner_for_message=lambda current, message: _driver_runner(
+                    current, turn_timeout, verbose, message.id
+                ),
                 on_switch=lambda current: stack.enter_context(
                     driver_lock(current)
                 ),
+                control=control,
             )
     except Exception as exc:  # noqa: BLE001 - 驱动异常必须落 job 终态
         job.update(
@@ -280,12 +357,16 @@ def main(job_id: str) -> int:
         return 1
 
     final = job.update(
-        status="interrupted" if reason == "stopped" else "done",
+        status="interrupted" if reason in ("stopped", "stop_requested") else "done",
         exit_code=code,
         ended_at=now_iso(),
         ended_ts=time.time(),
         turns_completed=turns,
-        last_error="" if code == 0 else "stopped by signal",
+        last_error=(
+            ""
+            if code == 0
+            else "stopped by ac stop" if reason == "stop_requested" else "stopped by signal"
+        ),
     )
     print(
         f"[ac] serve end session={session_id} reason={reason} turns={turns} "
@@ -352,7 +433,11 @@ def run_foreground(
             log=lambda line: print(line, file=sys.stderr, flush=True),
             boundary=boundary,
             runner_for=lambda current: _driver_runner(current, turn_timeout, verbose),
+            runner_for_message=lambda current, message: _driver_runner(
+                current, turn_timeout, verbose, message.id
+            ),
             on_switch=lambda current: stack.enter_context(driver_lock(current)),
+            control=SessionControl(),
         )
     print(
         f"[ac] serve end session={session_id} reason={reason} turns={turns}",

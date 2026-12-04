@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,7 @@ from .backends import BackendError, BackendResult, EventCallback, _is_interrupti
 from .errors import BackendTimeout, ConnectionFailed, RetryableBackendError, StreamInterrupted
 
 CHANNEL = "zcode-agent"
+TASK_CHANNEL = "zcode-task"
 PROJECT_CHANNEL = "project"
 DEFAULT_SERVER_ROOT = "~/.zcode/server"
 DEFAULT_TASKS_INDEX = "~/.zcode/v2/tasks-index.sqlite"
@@ -73,8 +75,54 @@ class ZCodeBackend:
         self._pending = b""
         # createSession/readSession 返回的模型目录：用于补齐 reasoningLevel。
         self._model_catalog: list[dict[str, Any]] = []
+        # 当前回合的活动会话：中断时由 watchdog 读取。
+        self._active_session_id = ""
+        self._active_workspace: dict[str, Any] = {}
 
     # ---- 公共入口 ----
+
+    def interrupt(self) -> bool:
+        """中断当前回合：``zcode-task`` 通道的 ``stopGeneration``。
+
+        ``zcode-agent`` 通道没有 interruptSession（实测 Method not found）；
+        ``stopGeneration`` 会把 v4 ``stop`` 命令发给同一 core，语义等同于
+        桌面端的停止按钮。用独立连接发送，避免与 run 线程抢帧。
+        """
+
+        session_id = self._active_session_id
+        workspace = self._active_workspace
+        if not session_id or not workspace:
+            return False
+        helper = self._spawn_helper()
+        try:
+            helper._connect()
+            params = dict(workspace)
+            params["taskId"] = session_id
+            params["runId"] = f"ac-interrupt-{os.getpid()}"
+            helper._call(
+                "stopGeneration", [params], channel=TASK_CHANNEL, timeout=10
+            )
+            print(
+                f"[ac] ZCode interrupt sent session={session_id}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001 - watchdog 会重试并记录原因
+            print(
+                f"[ac] ZCode interrupt failed session={session_id}: "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+        finally:
+            helper._close()
+
+    def _spawn_helper(self) -> "ZCodeBackend":
+        """为中断单独建连；测试可覆写为共享假连接。"""
+
+        return ZCodeBackend(self.server_url)
 
     def run(
         self,
@@ -86,6 +134,7 @@ class ZCodeBackend:
         on_event: EventCallback | None = None,
     ) -> BackendResult:
         workspace = self._workspace(cwd)
+        self._active_workspace = workspace
         self._connect()
         try:
             session_id = backend_session_id
@@ -94,9 +143,12 @@ class ZCodeBackend:
                 session_id = self._create_session(workspace)
             else:
                 base_count = len(self._read_messages(workspace, session_id))
+            self._active_session_id = session_id
             self._send_prompt(workspace, session_id, prompt, model)
             text, events = self._wait_for_turn(workspace, session_id, base_count, on_event)
         finally:
+            self._active_session_id = ""
+            self._active_workspace = {}
             self._close()
         return BackendResult(text, session_id, events=events)
 
@@ -337,6 +389,8 @@ class ZCodeBackend:
         seen_tools: set[str] = set()
         last_status: str | None = None
         stable = 0
+        seen_running = False
+        idle_without_text = 0
         consecutive_failures = 0
         deadline = time.time() + self.timeout
         while True:
@@ -400,8 +454,12 @@ class ZCodeBackend:
             if status == "completed" and not assistant_texts:
                 raise BackendError("ZCode 会话已完成但没有返回文本")
 
+            if status == "running":
+                seen_running = True
+
             if status in ("idle", "completed") and assistant_texts:
                 stable += 1
+                idle_without_text = 0
                 if stable >= 2 or status == "completed":
                     _record(events, on_event, {"type": "session_idle"})
                     if _is_interruption_text(text):
@@ -412,8 +470,22 @@ class ZCodeBackend:
                             backend_session_id=session_id,
                         )
                     return text, events
+            elif status == "idle" and seen_running:
+                # 回合曾经运行过，又回到 idle 却没有新的 assistant 文本：
+                # stop 之后 ZCode 会留下 user 中断标记并直接结束，不再产出
+                # 收尾文本。继续等只会拖到 turn-timeout，这里按中断收口。
+                stable = 0
+                idle_without_text += 1
+                if idle_without_text >= 2:
+                    _record(events, on_event, {"type": "session_idle"})
+                    raise StreamInterrupted(
+                        "ZCode 回合在停止后结束，没有返回 assistant 文本",
+                        partial=bool(events),
+                        backend_session_id=session_id,
+                    )
             else:
                 stable = 0
+                idle_without_text = 0
 
             if time.time() >= deadline:
                 raise BackendTimeout(f"ZCode 会话执行超时（{session_id}）")

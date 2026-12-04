@@ -106,6 +106,31 @@ class WorkerTests(JobTestBase):
         self.assertEqual(code, 1)
         self.assertEqual(len(meta["attempts"]), 1)
 
+    def test_user_interrupt_error_is_not_retried(self):
+        job = self._create(retries=3)
+        error = StreamInterrupted("用户中断")
+        error.interrupted = True
+        with mock.patch("agent_call.jobs.run_agent", side_effect=error) as runner:
+            code = jobs.worker_main(job.job_id, stdin=io.StringIO("hi"))
+        meta = job.read_meta()
+        self.assertEqual(code, 130)
+        self.assertEqual(meta["status"], "interrupted")
+        self.assertEqual(meta["exit_code"], 130)
+        self.assertEqual(runner.call_count, 1)
+        self.assertEqual(meta["attempts"][0]["status"], "interrupted")
+
+    def test_success_with_interrupted_result_marks_job_interrupted(self):
+        from dataclasses import replace
+
+        job = self._create()
+        result = replace(_result(), interrupted=True)
+        with mock.patch("agent_call.jobs.run_agent", return_value=result):
+            code = jobs.worker_main(job.job_id, stdin=io.StringIO("hi"))
+        meta = job.read_meta()
+        self.assertEqual(code, 130)
+        self.assertEqual(meta["status"], "interrupted")
+        self.assertEqual(meta["exit_code"], 130)
+
     def test_partial_failure_switches_session(self):
         job = self._create(retries=1)
         responses = [

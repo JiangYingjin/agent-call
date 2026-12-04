@@ -321,14 +321,16 @@ def run_with_retry(
                 on_event=on_event,
             )
         except Exception as exc:  # noqa: BLE001 - 统一分类后决定是否重试
-            retryable = bool(getattr(exc, "retryable", False))
+            interrupted = bool(getattr(exc, "interrupted", False))
+            # 用户主动中断不是故障，重试会重复副作用，直接结束。
+            retryable = bool(getattr(exc, "retryable", False)) and not interrupted
             partial = bool(getattr(exc, "partial", False))
             attempt = {
                 "attempt": index + 1,
                 "started_at": started,
                 "ended_at": now_iso(),
                 "session_id": session,
-                "status": "failed",
+                "status": "interrupted" if interrupted else "failed",
                 "error": str(exc),
                 "error_type": type(exc).__name__,
                 "retryable": retryable,
@@ -407,6 +409,15 @@ def worker_main(job_id: str, *, stdin: Any = None) -> int:
     except BaseException as exc:  # noqa: BLE001 - 必须落终态再退出
         message = f"ac: {exc}"
         print(message, file=sys.stderr, flush=True)
+        if getattr(exc, "interrupted", False):
+            job.update(
+                status="interrupted",
+                exit_code=130,
+                ended_at=now_iso(),
+                ended_ts=time.time(),
+                last_error=str(exc),
+            )
+            return 130
         job.update(
             status="failed",
             exit_code=1,
@@ -418,6 +429,17 @@ def worker_main(job_id: str, *, stdin: Any = None) -> int:
 
     payload = _result_payload(result)
     job.write_result(payload)
+    if result.interrupted:
+        job.update(
+            status="interrupted",
+            exit_code=130,
+            ended_at=now_iso(),
+            ended_ts=time.time(),
+            session_id=result.conversation_id,
+            last_error="interrupted by user",
+        )
+        print("[ac] 本轮已被用户中断", file=sys.stderr, flush=True)
+        return 130
     finished = job.update(
         status="done",
         exit_code=0,

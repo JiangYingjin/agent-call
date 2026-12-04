@@ -1,10 +1,37 @@
+import threading
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from agent_call import runtime
 from agent_call.backends import BackendResult
+from agent_call.control import SessionControl
+from agent_call.errors import StreamInterrupted
 from agent_call.store import SessionStore
+
+
+class BlockingBackend:
+    """等待被 interrupt() 释放的假后端，用于验证 watchdog 链路。"""
+
+    instance = None
+
+    def __init__(self, server_url, timeout=0):
+        self.server_url = server_url
+        self.interrupted = False
+        self.release = threading.Event()
+        BlockingBackend.instance = self
+
+    def interrupt(self):
+        self.interrupted = True
+        self.release.set()
+        return True
+
+    def run(self, prompt, *, backend_session_id, cwd, model, on_event=None):
+        self.release.wait(timeout=5)
+        raise StreamInterrupted(
+            "用户中断", backend_session_id=backend_session_id or "ses_block"
+        )
 
 
 class FakeBackend:
@@ -78,6 +105,41 @@ class RuntimeTests(unittest.TestCase):
         call = runtime.Call(model="luna-fast", workspace="/tmp")
         self.assertEqual(call.model, "gateway/luna-fast")
         self.assertIsNone(call.last_log_path)
+
+    def test_interrupt_watchdog_calls_backend_and_marks_error(self):
+        old = runtime.BACKENDS.get("blocking")
+        runtime.BACKENDS["blocking"] = BlockingBackend
+        try:
+            with TemporaryDirectory() as directory:
+                db = Path(directory) / "state.db"
+                store = SessionStore(db)
+                control = SessionControl(db)
+
+                def deliver():
+                    time.sleep(0.8)
+                    control.request_interrupt("block-task")
+
+                threading.Thread(target=deliver, daemon=True).start()
+                with self.assertRaises(runtime.AgentError) as caught:
+                    runtime.run_agent(
+                        "run",
+                        session_id="block-task",
+                        backend="blocking",
+                        model="luna-fast",
+                        cwd=directory,
+                        server_url="http://fake",
+                        store=store,
+                        control=control,
+                    )
+                self.assertTrue(caught.exception.interrupted)
+                self.assertTrue(BlockingBackend.instance.interrupted)
+                self.assertFalse(control.state("block-task").active)
+                self.assertEqual(store.get("block-task").status, "failed")
+        finally:
+            if old is None:
+                runtime.BACKENDS.pop("blocking", None)
+            else:
+                runtime.BACKENDS["blocking"] = old
 
     def test_runtime_forwards_event_callback(self):
         FakeBackend.calls = []

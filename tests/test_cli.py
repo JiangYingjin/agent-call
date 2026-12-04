@@ -15,6 +15,34 @@ class CliTests(unittest.TestCase):
         self.assertEqual(args.backend, "opencode")
 
 
+class InterruptCliTests(unittest.TestCase):
+    def test_interrupt_parser(self):
+        from agent_call.cli import _control_parser
+
+        args = _control_parser("interrupt").parse_args(["-s", "task1", "--wait"])
+        self.assertEqual(args.session_id, "task1")
+        self.assertTrue(args.wait)
+
+    def test_steer_parser(self):
+        from agent_call.cli import _control_parser
+
+        args = _control_parser("steer").parse_args(["-s", "task1", "改做 B", "--no-start"])
+        self.assertEqual(args.session_id, "task1")
+        self.assertEqual(args.text, "改做 B")
+        self.assertTrue(args.no_start)
+
+    def test_stop_session_parser(self):
+        from agent_call.cli import _job_parser
+
+        args = _job_parser("stop").parse_args(
+            ["-s", "task1", "--discard-pending", "--timeout", "5"]
+        )
+        self.assertIsNone(args.job)
+        self.assertEqual(args.session_id, "task1")
+        self.assertTrue(args.discard_pending)
+        self.assertEqual(args.timeout, 5)
+
+
 class DetachTests(unittest.TestCase):
     def test_detach_flags(self):
         args = build_parser().parse_args(["--detach", "任务"])

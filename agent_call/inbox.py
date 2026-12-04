@@ -32,8 +32,14 @@ PENDING = "pending"
 RUNNING = "running"
 DONE = "done"
 FAILED = "failed"
+INTERRUPTED = "interrupted"
 CANCELLED = "cancelled"
-TERMINAL = (DONE, FAILED, CANCELLED)
+TERMINAL = (DONE, FAILED, INTERRUPTED, CANCELLED)
+
+NORMAL = "normal"
+STEER = "steer"
+# steer 消息排在同会话所有普通消息之前；数值越大越先执行。
+STEER_PRIORITY = 100
 
 
 def _now() -> str:
@@ -53,6 +59,8 @@ class InboxMessage:
     result_text: str | None
     error: str | None
     job_id: str | None
+    priority: int = 0
+    kind: str = NORMAL
 
 
 class DriverAlreadyRunning(RuntimeError):
@@ -110,6 +118,22 @@ class SessionInbox:
                     ON session_input(conversation_id, status, seq)
                     """
                 )
+                # 增量迁移：老库没有 priority/kind 两列，补上后用默认值
+                # 保持既有消息的顺序语义（普通消息 priority=0）。
+                columns = {
+                    row[1]
+                    for row in connection.execute("PRAGMA table_info(session_input)")
+                }
+                if "priority" not in columns:
+                    connection.execute(
+                        "ALTER TABLE session_input "
+                        "ADD COLUMN priority INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "kind" not in columns:
+                    connection.execute(
+                        "ALTER TABLE session_input "
+                        "ADD COLUMN kind TEXT NOT NULL DEFAULT 'normal'"
+                    )
 
     @staticmethod
     def _message(row: sqlite3.Row | None) -> InboxMessage | None:
@@ -119,9 +143,18 @@ class SessionInbox:
 
     # ---- 入队 / 查询 ----
 
-    def enqueue(self, conversation_id: str, text: str) -> InboxMessage:
+    def enqueue(
+        self,
+        conversation_id: str,
+        text: str,
+        *,
+        kind: str = NORMAL,
+        priority: int | None = None,
+    ) -> InboxMessage:
         message_id = f"msg_{uuid.uuid4().hex[:24]}"
         created = _now()
+        if priority is None:
+            priority = STEER_PRIORITY if kind == STEER else 0
         with closing(self._connect()) as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
@@ -134,10 +167,20 @@ class SessionInbox:
                 connection.execute(
                     """
                     INSERT INTO session_input
-                        (id, conversation_id, seq, text, status, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                        (id, conversation_id, seq, text, status, created_at,
+                         priority, kind)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (message_id, conversation_id, seq, text, PENDING, created),
+                    (
+                        message_id,
+                        conversation_id,
+                        seq,
+                        text,
+                        PENDING,
+                        created,
+                        int(priority),
+                        kind,
+                    ),
                 )
                 connection.commit()
             except BaseException:
@@ -160,7 +203,7 @@ class SessionInbox:
                 """
                 SELECT * FROM session_input
                 WHERE conversation_id = ? AND status = ?
-                ORDER BY seq ASC LIMIT 1
+                ORDER BY priority DESC, seq ASC LIMIT 1
                 """,
                 (conversation_id, PENDING),
             ).fetchone()
@@ -273,6 +316,35 @@ class SessionInbox:
                     (FAILED, error[:4000], _now(), message_id),
                 )
 
+    def mark_interrupted(self, message_id: str, reason: str) -> None:
+        """用户主动中断：与失败区分，不触发 stop_on_error，也不算失败轮次。"""
+
+        with closing(self._connect()) as connection:
+            with connection:
+                connection.execute(
+                    """
+                    UPDATE session_input
+                    SET status = ?, error = ?, ended_at = ?
+                    WHERE id = ?
+                    """,
+                    (INTERRUPTED, reason[:4000], _now(), message_id),
+                )
+
+    def cancel_pending(self, conversation_id: str, *, reason: str = "cancelled by ac stop") -> int:
+        """把同会话所有 pending 消息标记为 cancelled（ac stop --discard-pending）。"""
+
+        with closing(self._connect()) as connection:
+            with connection:
+                cursor = connection.execute(
+                    """
+                    UPDATE session_input
+                    SET status = ?, error = ?, ended_at = ?
+                    WHERE conversation_id = ? AND status = ?
+                    """,
+                    (CANCELLED, reason, _now(), conversation_id, PENDING),
+                )
+        return cursor.rowcount
+
     def fail_stale_running(self, conversation_id: str, *, reason: str) -> int:
         """驱动启动时结算上一次异常退出遗留的 running 项。
 
@@ -300,9 +372,9 @@ class SessionInbox:
                     UPDATE session_input
                     SET status = ?, started_at = NULL, ended_at = NULL,
                         result_text = NULL, error = NULL
-                    WHERE id = ? AND status IN (?, ?, ?)
+                    WHERE id = ? AND status IN (?, ?, ?, ?)
                     """,
-                    (PENDING, message_id, FAILED, CANCELLED, DONE),
+                    (PENDING, message_id, FAILED, INTERRUPTED, CANCELLED, DONE),
                 )
                 if cursor.rowcount != 1:
                     raise ValueError(f"消息不可重新入队：{message_id}")

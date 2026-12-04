@@ -25,6 +25,8 @@ from .handoff import (
     perform_handoff,
     resolve_remaining_turns,
 )
+from .control import INTERRUPT, STEER, SessionControl
+from .inbox import STEER as STEER_KIND
 from .inbox import (
     TERMINAL,
     DriverAlreadyRunning,
@@ -59,6 +61,8 @@ CONTROL_COMMANDS = (
     "requeue",
     "should-handoff",
     "handoff",
+    "interrupt",
+    "steer",
 )
 DEFAULT_BACKEND = "opencode"
 
@@ -288,6 +292,10 @@ def _run_job_command(command: str, rest: list[str]) -> int:
     args = parser.parse_args(rest)
     if command == "jobs":
         return _cmd_jobs(args)
+    if command == "stop" and not args.job:
+        if not (args.session_id or os.environ.get("AC_SESSION_ID", "").strip()):
+            raise ValueError("ac stop 需要 job id，或 -s/--session 按会话停止")
+        return _cmd_stop_session(args)
     job = resolve_job(args.job)
     if command == "status":
         return _cmd_status(job, args)
@@ -326,6 +334,10 @@ def _run_control_command(command: str, rest: list[str]) -> int:
         return _cmd_inbox(args)
     if command == "requeue":
         return _cmd_requeue(args)
+    if command == "interrupt":
+        return _cmd_interrupt(args)
+    if command == "steer":
+        return _cmd_steer(args)
     if command == "should-handoff":
         return _cmd_should_handoff(args)
     if command == "handoff":
@@ -399,13 +411,42 @@ def _control_parser(command: str) -> argparse.ArgumentParser:
         parser.add_argument("--limit", type=int, default=20)
         parser.add_argument(
             "--status",
-            choices=("pending", "running", "done", "failed", "cancelled"),
+            choices=("pending", "running", "done", "failed", "interrupted", "cancelled"),
         )
         parser.add_argument("--json", action="store_true")
         return parser
     if command == "requeue":
         parser = argparse.ArgumentParser(prog="ac requeue")
         parser.add_argument("message", help="消息 ID")
+        parser.add_argument("--json", action="store_true")
+        return parser
+    if command == "interrupt":
+        parser = argparse.ArgumentParser(
+            prog="ac interrupt", description="停止会话当前正在执行的回合"
+        )
+        parser.add_argument("-s", "--session", dest="session_id", help="ac 外层会话 ID")
+        parser.add_argument(
+            "--wait", action="store_true", help="等待当前回合真正退出（最多 --timeout 秒）"
+        )
+        parser.add_argument("--timeout", type=float, default=30)
+        parser.add_argument("--json", action="store_true")
+        return parser
+    if command == "steer":
+        parser = argparse.ArgumentParser(
+            prog="ac steer",
+            description="插队：中断当前回合并让这条消息成为下一条执行（类似 ZCode 引导模式）",
+        )
+        parser.add_argument("text", nargs="?", help="消息内容；省略时从 stdin 读取")
+        parser.add_argument("-s", "--session", dest="session_id", help="ac 外层会话 ID")
+        parser.add_argument("--wait", action="store_true", help="等待本条消息执行完并输出结果")
+        parser.add_argument("--timeout", type=float, default=0, help="--wait 的超时秒数，0 表示不限制")
+        parser.add_argument("--no-start", action="store_true", help="没有驱动时不自动启动")
+        parser.add_argument(
+            "--idle-timeout",
+            type=float,
+            default=3600,
+            help="自动启动驱动时的空闲退出秒数；0 表示常驻",
+        )
         parser.add_argument("--json", action="store_true")
         return parser
     if command == "should-handoff":
@@ -542,21 +583,9 @@ def _cmd_send(args: argparse.Namespace) -> int:
 
     inbox = SessionInbox()
     message = inbox.enqueue(session_id, text)
-    job = None
-    if not args.no_start:
-        if not driver_alive(session_id):
-            job = _start_driver(record, args.idle_timeout)
-        else:
-            # 驱动可能恰好在这条消息入队前后空闲退出；短暂复核一次，
-            # 避免消息卡在 pending 却没有人消费。
-            time.sleep(0.15)
-            current = inbox.get(message.id)
-            if (
-                current is not None
-                and current.status == "pending"
-                and not driver_alive(session_id)
-            ):
-                job = _start_driver(record, args.idle_timeout)
+    job = _ensure_driver_after_enqueue(
+        record, inbox, message, no_start=args.no_start, idle_timeout=args.idle_timeout
+    )
     print(
         f"[ac] queued msg={message.id} seq={message.seq} session={session_id}",
         file=sys.stderr,
@@ -607,6 +636,247 @@ def _cmd_send(args: argparse.Namespace) -> int:
     return 0
 
 
+def _ensure_driver_after_enqueue(
+    record: Any,
+    inbox: SessionInbox,
+    message: InboxMessage,
+    *,
+    no_start: bool,
+    idle_timeout: float,
+) -> Job | None:
+    """入队后确保有驱动消费；返回本次自动拉起的 job（没有则为 None）。"""
+
+    if no_start:
+        return None
+    if not driver_alive(record.conversation_id):
+        return _start_driver(record, idle_timeout)
+    # 驱动可能恰好在这条消息入队前后空闲退出；短暂复核一次，
+    # 避免消息卡在 pending 却没有人消费。
+    time.sleep(0.15)
+    current = inbox.get(message.id)
+    if (
+        current is not None
+        and current.status == "pending"
+        and not driver_alive(record.conversation_id)
+    ):
+        return _start_driver(record, idle_timeout)
+    return None
+
+
+def _active_process_alive(state: Any) -> bool:
+    """活动回合的 PID 是否还活着；用于崩溃后避免无意义等待。"""
+
+    if not state.active:
+        return False
+    try:
+        os.kill(state.active_pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _require_session(session_id: str) -> Any:
+    record = SessionStore().get(session_id)
+    if record is None:
+        raise ValueError(
+            f"会话不存在：{session_id}；先用 ac serve -s {session_id} -b <backend> --cwd <dir> 初始化"
+        )
+    return record
+
+
+def _cmd_interrupt(args: argparse.Namespace) -> int:
+    if not (args.session_id or os.environ.get("AC_SESSION_ID", "").strip()):
+        raise ValueError("ac interrupt 需要 -s/--session（或设置 AC_SESSION_ID）")
+    session_id = _resolve_session_id(args.session_id)
+    _require_session(session_id)
+    control = SessionControl()
+    before = control.state(session_id)
+    if before.active and not _active_process_alive(before):
+        control.clear_active(session_id)
+        before = control.state(session_id)
+    state = control.request_interrupt(session_id, INTERRUPT)
+    if args.wait:
+        deadline = time.monotonic() + (args.timeout or 30)
+        while time.monotonic() < deadline:
+            state = control.state(session_id)
+            if not state.active:
+                break
+            time.sleep(0.2)
+    active = state.active
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "session_id": session_id,
+                    "status": "interrupt_timeout" if active else "interrupt_requested",
+                    "was_active": before.active,
+                    "target_message_id": state.interrupt_message_id or None,
+                    "active": active,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 1 if active else 0
+    if not before.active:
+        print(
+            f"[ac] 会话 {session_id} 当前没有运行中的回合；中断请求已记录，"
+            "不会影响下一轮"
+        )
+        return 0
+    print(
+        f"[ac] 已请求中断 session={session_id} "
+        f"target={state.interrupt_message_id or '-'}"
+    )
+    if active:
+        print("[ac] 当前回合仍在退出中；可加 --wait 或增大 --timeout 等待确认")
+        return 1 if args.wait else 0
+    return 0
+
+
+def _cmd_steer(args: argparse.Namespace) -> int:
+    if not (args.session_id or os.environ.get("AC_SESSION_ID", "").strip()):
+        raise ValueError("ac steer 需要 -s/--session（或设置 AC_SESSION_ID）")
+    session_id = _resolve_session_id(args.session_id)
+    text = args.text
+    if text is None:
+        if sys.stdin.isatty():
+            raise ValueError("缺少消息内容；请直接传入或通过 stdin 管道输入")
+        text = sys.stdin.read()
+    if not text.strip():
+        raise ValueError("消息内容不能为空")
+
+    record = _require_session(session_id)
+    if record.status == "handoff":
+        target = HandoffLog().latest_target(session_id)
+        hint = f"；请改用 ac steer -s {target}" if target else ""
+        raise ValueError(f"会话 {session_id} 已交接{hint}")
+
+    control = SessionControl()
+    inbox = SessionInbox()
+    # 先入队再请求中断：即使中断没来得及生效，这条消息也不会丢，
+    # 并且以 steer 优先级排在所有普通 pending 之前。
+    message = inbox.enqueue(session_id, text, kind=STEER_KIND)
+    state = control.state(session_id)
+    interrupted = bool(state.active)
+    if interrupted:
+        state = control.request_interrupt(session_id, STEER)
+    job = _ensure_driver_after_enqueue(
+        record, inbox, message, no_start=args.no_start, idle_timeout=args.idle_timeout
+    )
+    print(
+        f"[ac] steer queued msg={message.id} seq={message.seq} session={session_id} "
+        f"interrupted={str(interrupted).lower()}",
+        file=sys.stderr,
+    )
+    if not args.wait:
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "message_id": message.id,
+                        "session_id": session_id,
+                        "seq": message.seq,
+                        "status": message.status,
+                        "kind": message.kind,
+                        "interrupted": interrupted,
+                        "target_message_id": state.interrupt_message_id or None,
+                        "driver_job_id": job.job_id if job else None,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(message.id)
+        return 0
+
+    final = _wait_message(inbox, message, timeout=args.timeout)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "message_id": final.id,
+                    "session_id": session_id,
+                    "seq": final.seq,
+                    "status": final.status,
+                    "kind": final.kind,
+                    "text": final.result_text,
+                    "error": final.error,
+                    "driver_job_id": job.job_id if job else None,
+                },
+                ensure_ascii=False,
+            )
+        )
+    elif final.status == "done":
+        text_out = final.result_text or ""
+        if text_out:
+            sys.stdout.write(text_out)
+            if not text_out.endswith("\n"):
+                sys.stdout.write("\n")
+    if final.status != "done":
+        print(f"ac: 消息 {final.id} {final.status}：{final.error or ''}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_stop_session(args: argparse.Namespace) -> int:
+    session_id = _resolve_session_id(args.session_id)
+    _require_session(session_id)
+    control = SessionControl()
+    inbox = SessionInbox()
+    before = control.state(session_id)
+    if before.active and not _active_process_alive(before):
+        control.clear_active(session_id)
+        before = control.state(session_id)
+    running = driver_alive(session_id) or before.active
+    if not running:
+        # 没有驱动/活动回合：清掉可能残留的停止请求，避免下次 serve 立刻退出。
+        control.clear_stop(session_id)
+        if args.json:
+            print(
+                json.dumps(
+                    {"session_id": session_id, "status": "idle", "discarded": 0},
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(f"[ac] 会话 {session_id} 未在运行")
+        return 0
+
+    control.request_stop(session_id)
+    discarded = inbox.cancel_pending(session_id) if args.discard_pending else 0
+    deadline = time.monotonic() + (args.timeout or 30)
+    stopped = False
+    while time.monotonic() < deadline:
+        state = control.state(session_id)
+        if not driver_alive(session_id) and not state.active:
+            stopped = True
+            break
+        time.sleep(0.2)
+    status = "stopped" if stopped else "stop_timeout"
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "session_id": session_id,
+                    "status": status,
+                    "discarded": discarded,
+                },
+                ensure_ascii=False,
+            )
+        )
+    elif stopped:
+        extra = f"，已取消 {discarded} 条排队消息" if discarded else ""
+        print(f"[ac] 已停止会话 {session_id}{extra}")
+    else:
+        print(
+            f"ac: 已请求停止会话 {session_id}，但 {args.timeout:g}s 内仍未退出",
+            file=sys.stderr,
+        )
+    return 0 if stopped else 1
+
+
 def _wait_message(
     inbox: SessionInbox, message: InboxMessage, *, timeout: float = 0
 ) -> InboxMessage:
@@ -654,6 +924,8 @@ def _cmd_inbox(args: argparse.Namespace) -> int:
                         "id": message.id,
                         "seq": message.seq,
                         "status": message.status,
+                        "kind": message.kind,
+                        "priority": message.priority,
                         "created_at": message.created_at,
                         "started_at": message.started_at,
                         "ended_at": message.ended_at,
@@ -671,11 +943,11 @@ def _cmd_inbox(args: argparse.Namespace) -> int:
     if not messages:
         print(f"会话 {session_id} 的收件箱为空")
     else:
-        print(f"{'SEQ':<5}{'STATUS':<11}{'MSG':<32}{'CREATED':<22}PREVIEW")
+        print(f"{'SEQ':<5}{'KIND':<7}{'STATUS':<12}{'MSG':<32}{'CREATED':<22}PREVIEW")
         for message in reversed(messages):
             preview = " ".join(message.text.split())[:50]
             print(
-                f"{message.seq:<5}{message.status:<11}{message.id:<32}"
+                f"{message.seq:<5}{message.kind:<7}{message.status:<12}{message.id:<32}"
                 f"{message.created_at:<22}{preview}"
             )
     events = HandoffLog(inbox.db_path).for_session(session_id)
@@ -827,6 +1099,18 @@ def _job_parser(command: str) -> argparse.ArgumentParser:
         parser.add_argument("--limit", type=int, default=20, help="最多显示条数")
         parser.add_argument("--json", action="store_true", help="输出 JSON")
         return parser
+    if command == "stop":
+        parser.add_argument(
+            "job", nargs="?", help="job id（支持唯一前缀、last）；省略时用 -s 停止会话"
+        )
+        parser.add_argument("--force", action="store_true", help="立即 SIGKILL")
+        parser.add_argument("-s", "--session", dest="session_id", help="按会话停止驱动")
+        parser.add_argument("--timeout", type=float, default=30, help="等待停止的超时秒数")
+        parser.add_argument(
+            "--discard-pending", action="store_true", help="同时取消所有排队中的消息"
+        )
+        parser.add_argument("--json", action="store_true")
+        return parser
     parser.add_argument("job", help="job id（支持唯一前缀、last）")
     if command == "status":
         parser.add_argument("--json", action="store_true", help="输出 JSON")
@@ -835,8 +1119,6 @@ def _job_parser(command: str) -> argparse.ArgumentParser:
     elif command == "wait":
         parser.add_argument("--timeout", type=float, default=0, help="等待超时秒数，0 表示不限制")
         parser.add_argument("-q", "--quiet", action="store_true", help="不输出状态行")
-    elif command == "stop":
-        parser.add_argument("--force", action="store_true", help="立即 SIGKILL")
     return parser
 
 

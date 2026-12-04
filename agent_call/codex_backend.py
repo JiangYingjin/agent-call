@@ -38,6 +38,51 @@ class CodexBackend:
         self._text_by_item: dict[str, str] = {}
         self._text_order: list[str] = []
         self._terminal: dict[str, Any] | None = None
+        self._active_thread_id = ""
+        self._active_turn_id = ""
+
+    def interrupt(self) -> bool:
+        """通过第二条连接发送 ``turn/interrupt``。
+
+        运行中的连接由 run 线程独占读取，watchdog 不能复用，否则会与
+        ``_receive`` 抢同一 WebSocket 的帧。中断是一次性控制请求，单独
+        建连最稳。
+        """
+
+        thread_id = self._active_thread_id
+        turn_id = self._active_turn_id
+        if not thread_id or not turn_id:
+            return False
+        helper = self._spawn_helper()
+        try:
+            helper._ws = helper._connect()
+            helper._request(
+                "initialize",
+                {
+                    "clientInfo": {
+                        "name": helper.client_name,
+                        "title": "agent-call interrupt",
+                        "version": "0.1.0",
+                    }
+                },
+                None,
+            )
+            helper._send({"method": "initialized", "params": {}})
+            helper._request(
+                "turn/interrupt",
+                {"threadId": thread_id, "turnId": turn_id},
+                None,
+            )
+            return True
+        except Exception:
+            return False
+        finally:
+            helper._close()
+
+    def _spawn_helper(self) -> "CodexBackend":
+        """中断用独立连接；测试可覆写为共享假连接。"""
+
+        return CodexBackend(self.server_url, timeout=min(self.timeout, 15))
 
     def run(
         self,
@@ -100,8 +145,10 @@ class CodexBackend:
             }
             if model and model != "default":
                 turn_params["model"] = _codex_model(model, BackendError)
+            self._active_thread_id = session_id
             turn_result = self._request("turn/start", turn_params, on_event)
             turn_id = str((turn_result.get("turn") or {}).get("id") or "")
+            self._active_turn_id = turn_id
             self._wait_for_terminal(on_event, session_id, turn_id)
             terminal_turn = (self._terminal or {}).get("turn") or {}
             status = terminal_turn.get("status")
@@ -124,6 +171,8 @@ class CodexBackend:
         except Exception as exc:
             raise BackendError(f"Codex app-server 调用失败：{exc}") from exc
         finally:
+            self._active_thread_id = ""
+            self._active_turn_id = ""
             self._close()
 
     def _connect(self):
