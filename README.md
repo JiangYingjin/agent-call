@@ -101,6 +101,43 @@ ac log <serve-job> -f
 
 与 `ac bg` 的分工：`ac bg` 是一次性委派（一轮一个 job）；`ac serve + ac send` 是同会话连续多轮，适合长任务中途追加指令。
 
+## 轮次边界 handoff（should-handoff / handoff / serve --auto-handoff）
+
+`ac` 在轮次边界判断「继续当前会话」还是「写交接并新建会话」。决策只消费 `zusage` / `zhandoff` 的结果（上下文 C、每轮请求数 q、缓存命中 h、剩余轮次 R、成本阈值 C\*(R)），不在 ac 内复制价格或成本公式；ZCode 以外的后端和观测失败一律降级为 `continue`，不阻塞队列。
+
+```bash
+# 只读决策：输出 action / C / R / q / h / C* / reason
+ac should-handoff -s task1 --remaining-turns 5
+ac should-handoff -s task1 --remaining-turns 5 --json
+
+# 常驻驱动在轮次边界自动决策（每轮结束、取下一队列消息前）
+ac serve -s task1 -b zcode --cwd ~/.agents --auto-handoff --remaining-turns 5 \
+  --handoff-intent /root/.agents/intents/<task>/INTENT.md \
+  --handoff-doc /root/.agents/intents/<task>/HANDOFF.md
+
+# 手工立即交接（不等待阈值）
+ac handoff -s task1 --intent /root/.agents/intents/<task>/INTENT.md \
+  --handoff-doc /root/.agents/intents/<task>/HANDOFF.md
+```
+
+判定规则（`zhandoff` 给出数值，ac 只做映射）：
+
+- `context ≥ 硬护栏（约 60% 窗口）` 或 `context ≥ C*(R)` → `handoff`；
+- `R ≤ 1` → `continue`（收尾）；硬护栏优先于 `R ≤ 1`，进入压缩风险区时先交接；
+- 达到 C\*(R) 的 80% → `continue`，但 reason 提示先更新 INTENT/HANDOFF；
+- R 优先级：`--remaining-turns` > `--max-turns` 剩余 > 队列深度（pending 条数）> 5，`--json` 的 `r_source` 标明来源。队列只剩 1 条时 R=1 会继续；长任务建议显式传 R。
+
+handoff 执行语义：
+
+- 新会话 ID 为 `<session>-N`（递增、已存在则跳过，绝不覆盖），沿用原 backend/model/cwd/server；
+- 新会话首条消息引用 INTENT/HANDOFF 绝对路径，要求先复述状态再继续；
+- 旧会话的 pending 消息**保持消息 id** 迁移到新会话（先交接提示、后旧消息）；
+- 旧会话 `status=handoff`：`ac send -s <旧会话>` 会拒绝并提示新会话；`ac send --wait` 仍按消息 id 跟随到新会话；
+- `ac inbox` 文本模式在末尾显示 `handoff →/←` 事件（moved、观测来源与原因）；
+- 决策或交接失败（zusage 超时、二进制缺失、建会话失败）只记日志并继续当前会话。
+
+`AC_ZHANDOFF_BIN=/path/to/fake` 可替换观测命令用于测试；决策的 `--json`、驱动日志、`ac inbox` 审计和交接提示都会记录观测来源，覆盖默认 zhandoff 时明确标注「可能是测试替身，C/q/h 不代表真实会话」，避免把模拟数字写进交接记录。单次观测默认超时 5 秒，`--handoff-timeout` 可调。
+
 ## 配置
 
 | 变量 | 默认值 | 说明 |

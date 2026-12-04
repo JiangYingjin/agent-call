@@ -11,10 +11,20 @@ import json
 import os
 import sys
 import time
+from dataclasses import replace
 from typing import Any
 
 from .config import load_config
 from .events import format_event
+from .handoff import (
+    CONTINUE,
+    DEFAULT_TIMEOUT,
+    HANDOFF,
+    HandoffLog,
+    decide,
+    perform_handoff,
+    resolve_remaining_turns,
+)
 from .inbox import (
     TERMINAL,
     DriverAlreadyRunning,
@@ -37,11 +47,19 @@ from .jobs import (
     stop_job,
     wait_job,
 )
-from .runtime import AgentResult, _resolve_session_id, prepare_session, run_agent
+from .runtime import AgentResult, _resolve_session_id, prepare_session
 from .store import SessionStore
 
 JOB_COMMANDS = ("jobs", "status", "log", "wait", "stop", "bg")
-CONTROL_COMMANDS = ("serve", "send", "queue", "inbox", "requeue")
+CONTROL_COMMANDS = (
+    "serve",
+    "send",
+    "queue",
+    "inbox",
+    "requeue",
+    "should-handoff",
+    "handoff",
+)
 DEFAULT_BACKEND = "opencode"
 
 
@@ -308,6 +326,10 @@ def _run_control_command(command: str, rest: list[str]) -> int:
         return _cmd_inbox(args)
     if command == "requeue":
         return _cmd_requeue(args)
+    if command == "should-handoff":
+        return _cmd_should_handoff(args)
+    if command == "handoff":
+        return _cmd_handoff(args)
     raise ValueError(f"未知子命令：{command}")
 
 
@@ -330,6 +352,29 @@ def _control_parser(command: str) -> argparse.ArgumentParser:
         )
         parser.add_argument("--max-turns", type=int, default=0, help="处理多少轮后退出；0 表示不限")
         parser.add_argument("--stop-on-error", action="store_true", help="某轮失败后停止")
+        parser.add_argument(
+            "--auto-handoff",
+            action="store_true",
+            help="轮次边界按上下文成本自动决定继续或交接（仅 ZCode 有数据）",
+        )
+        parser.add_argument(
+            "--remaining-turns",
+            type=int,
+            default=None,
+            help="预计剩余轮次 R；省略时按 max-turns 剩余或队列深度估计",
+        )
+        parser.add_argument("--handoff-intent", help="交接时要求新会话读取的 INTENT 绝对路径")
+        parser.add_argument("--handoff-doc", help="交接时要求新会话读取的 HANDOFF 绝对路径")
+        parser.add_argument(
+            "--handoff-price-mode",
+            help="传给 zhandoff 的 --price-mode（actual_peak/actual_offpeak/official_*）",
+        )
+        parser.add_argument(
+            "--handoff-timeout",
+            type=float,
+            default=0,
+            help="单次 zusage/zhandoff 观测超时秒数；0 使用默认 5 秒",
+        )
         parser.add_argument("--foreground", action="store_true", help="前台运行（调试用）")
         parser.add_argument("--json", action="store_true")
         return parser
@@ -363,6 +408,29 @@ def _control_parser(command: str) -> argparse.ArgumentParser:
         parser.add_argument("message", help="消息 ID")
         parser.add_argument("--json", action="store_true")
         return parser
+    if command == "should-handoff":
+        parser = argparse.ArgumentParser(prog="ac should-handoff")
+        parser.add_argument("-s", "--session", dest="session_id", required=True)
+        parser.add_argument("--remaining-turns", type=int, default=None)
+        parser.add_argument("--price-mode", default=None)
+        parser.add_argument(
+            "--timeout",
+            type=float,
+            default=DEFAULT_TIMEOUT,
+            help="zusage/zhandoff 观测超时秒数",
+        )
+        parser.add_argument("--json", action="store_true")
+        return parser
+    if command == "handoff":
+        parser = argparse.ArgumentParser(prog="ac handoff")
+        parser.add_argument("-s", "--session", dest="session_id", required=True)
+        parser.add_argument("--remaining-turns", type=int, default=None)
+        parser.add_argument("--price-mode", default=None)
+        parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+        parser.add_argument("--intent", help="INTENT 绝对路径")
+        parser.add_argument("--handoff-doc", help="HANDOFF 绝对路径")
+        parser.add_argument("--json", action="store_true")
+        return parser
     raise ValueError(f"未知子命令：{command}")
 
 
@@ -390,6 +458,12 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             max_turns=args.max_turns,
             stop_on_error=args.stop_on_error,
             turn_timeout=args.turn_timeout,
+            auto_handoff=args.auto_handoff,
+            remaining_turns=args.remaining_turns,
+            handoff_intent=args.handoff_intent,
+            handoff_doc=args.handoff_doc,
+            handoff_price_mode=args.handoff_price_mode,
+            handoff_timeout=args.handoff_timeout,
         )
 
     job = create_driver_job(
@@ -402,6 +476,12 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         max_turns=args.max_turns,
         stop_on_error=args.stop_on_error,
         turn_timeout=args.turn_timeout,
+        auto_handoff=args.auto_handoff,
+        remaining_turns=args.remaining_turns,
+        handoff_intent=args.handoff_intent or "",
+        handoff_doc=args.handoff_doc or "",
+        handoff_price_mode=args.handoff_price_mode or "",
+        handoff_timeout=args.handoff_timeout,
     )
     print(f"[ac] serve job: {job.job_id} (session: {session_id})", file=sys.stderr)
     if args.json:
@@ -415,6 +495,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                     "cwd": record.cwd,
                     "status": "queued",
                     "kind": "serve",
+                    "auto_handoff": bool(args.auto_handoff),
                 },
                 ensure_ascii=False,
             )
@@ -454,6 +535,10 @@ def _cmd_send(args: argparse.Namespace) -> int:
         raise ValueError(
             f"会话不存在：{session_id}；先用 ac serve -s {session_id} -b <backend> --cwd <dir> 初始化"
         )
+    if record.status == "handoff":
+        target = HandoffLog().latest_target(session_id)
+        hint = f"；请改用 ac send -s {target}" if target else ""
+        raise ValueError(f"会话 {session_id} 已交接{hint}")
 
     inbox = SessionInbox()
     message = inbox.enqueue(session_id, text)
@@ -585,14 +670,27 @@ def _cmd_inbox(args: argparse.Namespace) -> int:
         return 0
     if not messages:
         print(f"会话 {session_id} 的收件箱为空")
-        return 0
-    print(f"{'SEQ':<5}{'STATUS':<11}{'MSG':<32}{'CREATED':<22}PREVIEW")
-    for message in reversed(messages):
-        preview = " ".join(message.text.split())[:50]
-        print(
-            f"{message.seq:<5}{message.status:<11}{message.id:<32}"
-            f"{message.created_at:<22}{preview}"
-        )
+    else:
+        print(f"{'SEQ':<5}{'STATUS':<11}{'MSG':<32}{'CREATED':<22}PREVIEW")
+        for message in reversed(messages):
+            preview = " ".join(message.text.split())[:50]
+            print(
+                f"{message.seq:<5}{message.status:<11}{message.id:<32}"
+                f"{message.created_at:<22}{preview}"
+            )
+    events = HandoffLog(inbox.db_path).for_session(session_id)
+    if events:
+        print()
+        for event in events:
+            if event.get("old_session_id") == session_id:
+                flow = f"→ {event.get('new_session_id')}"
+            else:
+                flow = f"← {event.get('old_session_id')}"
+            print(
+                f"handoff {flow} at {event.get('created_at')} "
+                f"moved={event.get('pending_moved')} "
+                f"src={event.get('zhandoff_bin') or '-'} reason={event.get('reason')}"
+            )
     return 0
 
 
@@ -603,6 +701,123 @@ def _cmd_requeue(args: argparse.Namespace) -> int:
         print(json.dumps({"id": message.id, "seq": message.seq, "status": message.status}))
     else:
         print(f"[ac] requeued msg={message.id} seq={message.seq}")
+    return 0
+
+
+# ---- handoff 决策与执行 ----
+
+
+def _decision_for(
+    record: Any,
+    args: argparse.Namespace,
+    *,
+    pending: int = 0,
+    max_turns: int = 0,
+    turns_completed: int = 0,
+):
+    remaining, r_source = resolve_remaining_turns(
+        args.remaining_turns, pending, max_turns, turns_completed
+    )
+    return decide(
+        record.conversation_id,
+        backend=record.backend,
+        backend_session_id=record.backend_session_id,
+        remaining_turns=remaining,
+        r_source=r_source,
+        timeout=getattr(args, "timeout", DEFAULT_TIMEOUT) or DEFAULT_TIMEOUT,
+        price_mode=getattr(args, "price_mode", None),
+    )
+
+
+def _cmd_should_handoff(args: argparse.Namespace) -> int:
+    record = SessionStore().get(args.session_id)
+    if record is None:
+        raise ValueError(f"会话不存在：{args.session_id}")
+    inbox = SessionInbox()
+    pending = inbox.pending_count(args.session_id)
+    decision = _decision_for(record, args, pending=pending)
+    if args.json:
+        print(json.dumps(decision.to_dict(), ensure_ascii=False, indent=2))
+        return 0
+    print(
+        f"session: {decision.conversation_id} "
+        f"({record.backend} {record.backend_session_id or '-'})"
+    )
+    print(f"action:  {decision.action}")
+    print(f"reason:  {decision.reason}")
+    print(
+        f"context: {decision.context if decision.context is not None else '-'} tokens"
+    )
+    print(f"turns:   R={decision.remaining_turns} ({decision.r_source})")
+    if decision.requests_per_turn is not None:
+        hit = (
+            f" · 缓存命中 {decision.cache_hit_rate:.1%}"
+            if decision.cache_hit_rate is not None
+            else ""
+        )
+        print(f"rate:    q={decision.requests_per_turn:.1f} 请求/轮{hit}")
+    print(
+        f"limits:  C*={decision.threshold if decision.threshold is not None else '-'}"
+        f" · 硬护栏={decision.hard_guard if decision.hard_guard is not None else '-'}"
+    )
+    if decision.savings is not None:
+        print(f"savings: ${decision.savings:.3f}")
+    if decision.zhandoff_verdict:
+        print(f"zhandoff: {decision.zhandoff_verdict}")
+    if decision.zhandoff_bin:
+        suffix = (
+            "（AC_ZHANDOFF_BIN 覆盖，可能是测试替身，数字不代表真实会话）"
+            if decision.zhandoff_overridden
+            else ""
+        )
+        print(f"source:  {decision.zhandoff_bin}{suffix}")
+    if decision.degraded:
+        print("degraded: true（观测不可用，降级为继续）")
+    return 0
+
+
+def _cmd_handoff(args: argparse.Namespace) -> int:
+    store = SessionStore()
+    record = store.get(args.session_id)
+    if record is None:
+        raise ValueError(f"会话不存在：{args.session_id}")
+    inbox = SessionInbox()
+    pending = inbox.pending_count(args.session_id)
+    decision = _decision_for(record, args, pending=pending)
+    if decision.action == CONTINUE:
+        decision = replace(decision, action=HANDOFF, reason=f"manual：{decision.reason}")
+    previous = inbox.list(args.session_id, limit=1, statuses=("done",))
+    last_result = (previous[0].result_text or "") if previous else ""
+    outcome = perform_handoff(
+        record,
+        decision,
+        store=store,
+        inbox=inbox,
+        intent_path=args.intent,
+        handoff_doc=args.handoff_doc,
+        last_result=last_result,
+    )
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "old_session_id": outcome.old_session_id,
+                    "new_session_id": outcome.new_session_id,
+                    "moved_messages": outcome.moved_messages,
+                    "prompt_message_id": outcome.prompt_message_id,
+                    "decision": decision.to_dict(),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+    print(
+        f"[ac] handoff {outcome.old_session_id} -> {outcome.new_session_id} "
+        f"moved={outcome.moved_messages}"
+    )
+    print(f"[ac] 交接提示 msg={outcome.prompt_message_id}（新会话首条）")
+    print(f"[ac] 继续投递：ac send -s {outcome.new_session_id} \"...\"")
     return 0
 
 
@@ -638,10 +853,10 @@ def _cmd_jobs(args: argparse.Namespace) -> int:
     for meta in metas:
         report = status_report(meta)
         print(
-            f"{str(meta.get('job_id')):<29}"
+            f"{meta.get('job_id')!s:<29}"
             f"{str(meta.get('session_id'))[:23]:<24}"
-            f"{str(meta.get('backend')):<10}"
-            f"{str(meta.get('status')):<12}"
+            f"{meta.get('backend')!s:<10}"
+            f"{meta.get('status')!s:<12}"
             f"{_duration(report.get('duration_seconds'))}"
         )
     return 0

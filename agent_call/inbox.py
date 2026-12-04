@@ -194,6 +194,46 @@ class SessionInbox:
             ).fetchone()
         return int(row["total"]) if row else 0
 
+    def move_pending(self, source: str, target: str) -> int:
+        """把 source 的 pending 消息按序迁移到 target（同一条记录换会话）。
+
+        handoff 使用：消息 id 保持不变，因此 ``ac send --wait`` 仍能按 id
+        找到迁移后的消息并跟随到新会话。target 的 seq 从当前最大值继续，
+        与先入队的交接提示保持“提示在前、旧消息在后”的顺序。
+        """
+
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                rows = connection.execute(
+                    """
+                    SELECT id FROM session_input
+                    WHERE conversation_id = ? AND status = ?
+                    ORDER BY seq ASC
+                    """,
+                    (source, PENDING),
+                ).fetchall()
+                if not rows:
+                    connection.commit()
+                    return 0
+                row = connection.execute(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM session_input "
+                    "WHERE conversation_id = ?",
+                    (target,),
+                ).fetchone()
+                seq = int(row["next"])
+                for item in rows:
+                    connection.execute(
+                        "UPDATE session_input SET conversation_id = ?, seq = ? WHERE id = ?",
+                        (target, seq, item["id"]),
+                    )
+                    seq += 1
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+        return len(rows)
+
     # ---- 状态迁移 ----
 
     def mark_running(self, message_id: str, *, job_id: str | None = None) -> bool:

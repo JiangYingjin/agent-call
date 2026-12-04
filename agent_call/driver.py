@@ -14,6 +14,7 @@ import os
 import signal
 import sys
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -39,6 +40,11 @@ class DriveStats:
     turns_completed: int = 0
     turns_failed: int = 0
     last_message_id: str | None = None
+    session_id: str = ""
+
+
+# 边界回调：拿到 (当前会话, 统计, 下一条 pending) 后，返回切换信号或 None。
+Boundary = Callable[[str, DriveStats, InboxMessage], Any | None]
 
 
 def _noop(_: str) -> None:
@@ -57,11 +63,18 @@ def drive(
     should_stop: Callable[[], bool] | None = None,
     log: EventSink = _noop,
     on_turn_done: Callable[[DriveStats, InboxMessage], None] | None = None,
+    boundary: Boundary | None = None,
+    runner_for: Callable[[str], Runner] | None = None,
+    on_switch: Callable[[str], None] | None = None,
 ) -> tuple[int, int, str]:
     """消费队列直到空闲超时 / 达到轮次上限 / 收到停止信号。
 
     返回 ``(退出码, 完成轮数, 结束原因)``。``runner`` 接收消息文本并返回
     带 ``text`` 属性的结果；测试可注入假 runner。
+
+    ``boundary`` 在“已有下一条 pending、尚未标记 running”时调用；返回带
+    ``new_session_id`` 的对象即切换会话（handoff），随后用 ``runner_for``
+    为新会话构造 runner 并继续消费。返回 None 表示继续当前会话。
     """
 
     inbox = inbox or SessionInbox()
@@ -72,7 +85,7 @@ def drive(
     if stale:
         log(f"[ac] 结算了 {stale} 条上次异常退出遗留的 running 消息")
 
-    stats = DriveStats()
+    stats = DriveStats(session_id=session_id)
     last_activity = time.monotonic()
     while True:
         if stopping():
@@ -86,6 +99,26 @@ def drive(
                 return 0, stats.turns_completed, "idle_timeout"
             time.sleep(poll)
             continue
+
+        if boundary is not None:
+            switch = boundary(session_id, stats, message)
+            if switch is not None:
+                previous = session_id
+                session_id = str(getattr(switch, "new_session_id", ""))
+                if not session_id:
+                    raise ValueError("boundary 返回的 new_session_id 为空")
+                stats.session_id = session_id
+                if on_switch is not None:
+                    # 驱动需要同时持有新会话的驱动锁，否则 ac send/--wait 会
+                    # 误判“没有驱动”并重复拉起第二个驱动。
+                    on_switch(session_id)
+                if runner_for is not None:
+                    runner = runner_for(session_id)
+                log(
+                    f"[ac] handoff {previous} -> {session_id} "
+                    f"({getattr(switch, 'reason', '')})"
+                )
+                continue
 
         if not inbox.mark_running(message.id):
             # 另一路径抢先处理了同一条（正常不会发生），跳过。
@@ -138,6 +171,27 @@ def _driver_runner(session_id: str, turn_timeout: float, verbose: bool) -> Runne
     return run
 
 
+def _boundary_from_meta(
+    meta: dict[str, Any], *, log: EventSink = _noop
+) -> Boundary | None:
+    """从 serve job 的 meta 构造 auto-handoff 边界回调。"""
+
+    if not meta.get("auto_handoff"):
+        return None
+    from .handoff import DEFAULT_TIMEOUT, make_boundary
+
+    remaining = meta.get("remaining_turns")
+    return make_boundary(
+        remaining_turns=int(remaining) if remaining is not None else None,
+        max_turns=int(meta.get("max_turns") or 0),
+        intent_path=meta.get("handoff_intent") or None,
+        handoff_doc=meta.get("handoff_doc") or None,
+        price_mode=meta.get("handoff_price_mode") or None,
+        timeout=float(meta.get("handoff_timeout") or DEFAULT_TIMEOUT),
+        log=log,
+    )
+
+
 def main(job_id: str) -> int:
     job = Job(job_id)
     meta = job.read_meta()
@@ -154,6 +208,7 @@ def main(job_id: str) -> int:
     max_turns = int(meta.get("max_turns") or 0)
     stop_on_error = bool(meta.get("stop_on_error"))
     verbose = bool(meta.get("verbose"))
+    boundary = _boundary_from_meta(meta, log=lambda line: print(line, file=sys.stderr, flush=True))
 
     # 幂等：会话记录应已由 ac serve 创建；这里兜底并校验绑定。
     prepare_session(session_id, store=None)
@@ -183,19 +238,19 @@ def main(job_id: str) -> int:
         flush=True,
     )
 
-    stats = DriveStats()
-
     def persist_turn(current: DriveStats, message: InboxMessage) -> None:
         job.update(
             turns_completed=current.turns_completed,
             turns_failed=current.turns_failed,
             last_message_id=current.last_message_id,
+            current_session_id=current.session_id,
             last_activity_at=now_iso(),
             last_activity_ts=time.time(),
         )
 
     try:
-        with driver_lock(session_id):
+        with ExitStack() as stack:
+            stack.enter_context(driver_lock(session_id))
             code, turns, reason = drive(
                 session_id,
                 _driver_runner(session_id, turn_timeout, verbose),
@@ -205,6 +260,13 @@ def main(job_id: str) -> int:
                 should_stop=lambda: stopping["value"],
                 log=lambda line: print(line, file=sys.stderr, flush=True),
                 on_turn_done=persist_turn,
+                boundary=boundary,
+                runner_for=lambda current: _driver_runner(
+                    current, turn_timeout, verbose
+                ),
+                on_switch=lambda current: stack.enter_context(
+                    driver_lock(current)
+                ),
             )
     except Exception as exc:  # noqa: BLE001 - 驱动异常必须落 job 终态
         job.update(
@@ -242,6 +304,12 @@ def run_foreground(
     stop_on_error: bool = False,
     turn_timeout: float = 0,
     verbose: bool = False,
+    auto_handoff: bool = False,
+    remaining_turns: int | None = None,
+    handoff_intent: str | None = None,
+    handoff_doc: str | None = None,
+    handoff_price_mode: str | None = None,
+    handoff_timeout: float = 0,
 ) -> int:
     """前台运行驱动（``ac serve --foreground``，调试用）。"""
 
@@ -260,7 +328,20 @@ def run_foreground(
         file=sys.stderr,
         flush=True,
     )
-    with driver_lock(session_id):
+    boundary = _boundary_from_meta(
+        {
+            "auto_handoff": auto_handoff,
+            "remaining_turns": remaining_turns,
+            "max_turns": max_turns,
+            "handoff_intent": handoff_intent,
+            "handoff_doc": handoff_doc,
+            "handoff_price_mode": handoff_price_mode,
+            "handoff_timeout": handoff_timeout,
+        },
+        log=lambda line: print(line, file=sys.stderr, flush=True),
+    )
+    with ExitStack() as stack:
+        stack.enter_context(driver_lock(session_id))
         code, turns, reason = drive(
             session_id,
             _driver_runner(session_id, turn_timeout, verbose),
@@ -269,6 +350,9 @@ def run_foreground(
             stop_on_error=stop_on_error,
             should_stop=lambda: stopping["value"],
             log=lambda line: print(line, file=sys.stderr, flush=True),
+            boundary=boundary,
+            runner_for=lambda current: _driver_runner(current, turn_timeout, verbose),
+            on_switch=lambda current: stack.enter_context(driver_lock(current)),
         )
     print(
         f"[ac] serve end session={session_id} reason={reason} turns={turns}",
