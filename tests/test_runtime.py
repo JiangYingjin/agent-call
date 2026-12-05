@@ -50,7 +50,7 @@ class FakeBackend:
 class RuntimeTests(unittest.TestCase):
     def test_backend_default_cwd(self):
         self.assertEqual(
-            runtime._resolve_cwd(None, None, "zcode"), str(Path.home() / ".cursor")
+            runtime._resolve_cwd(None, None, "zcode"), str(Path.home() / ".agents")
         )
         self.assertEqual(
             runtime._resolve_cwd(None, None, "codex"), str(Path.home() / "work")

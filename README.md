@@ -202,7 +202,7 @@ ac next ...   # 别名
 
 Codex 后端的会话默认工作目录是 `~/work`，并把 Codex 返回的 thread ID 写入同一份 SQLite 会话映射；因此后续 `ac -s ...` 会继续原 Codex thread。只要桌面端把该目录识别为 Work 项目，app-server 创建的 thread 会自动出现在该项目中。桌面端排序由其 sidebar 偏好控制，推荐设置 `projects=updated_at`；`ac` 本身不伪造或直接写桌面端私有状态。
 
-ZCode 后端默认使用模型 `main`（reasoning level 为模型目录里的 `max`）、权限模式 `yolo`（完全访问，工具调用无需审批）；纯模型名会从桌面端 `provider_config.json` 反查 provider，也可显式写 `provider/model` 或 `model$level`。ZCode 后端不自己启动 agent，而是复用 core 的 `zcode-agent` channel 创建会话并发送消息；会话由 core 写入 `tasks-index`，因此**ZCode 桌面端的任务列表会实时出现该会话**（实测 4.0.0）。不传 `--cwd` 时默认使用 `~/.cursor`（桌面端已注册项目，不随执行目录漂移）；显式 `--cwd` 与已绑定会话优先。`ac` 会从 `tasks-index.sqlite` 自动解析该目录的 remote workspace identity 与 project id；若该 cwd 还不是桌面端项目（remote host 会以 `project.remote-project-required` 拒绝），`ac` 通过 `project` channel 自动把它注册为项目后重试（`AC_ZCODE_AUTO_PROJECT=0` 可关闭）。自动注册的项目会出现在桌面端项目列表，不需要时可在桌面端删除。
+ZCode 后端默认使用模型 `main`（reasoning level 为模型目录里的 `max`）、权限模式 `yolo`（完全访问，工具调用无需审批）；纯模型名会从桌面端 `provider_config.json` 反查 provider，也可显式写 `provider/model` 或 `model$level`。ZCode 后端不自己启动 agent，而是复用 core 的 `zcode-agent` channel 创建会话并发送消息；会话由 core 写入 `tasks-index`，因此**ZCode 桌面端的任务列表会实时出现该会话**（实测 4.0.0）。不传 `--cwd` 时默认使用 `~/.agents`（桌面端已注册项目，不随执行目录漂移；2026-12-05 前为 `~/.cursor`）；显式 `--cwd` 与已绑定会话优先。`ac` 会从 `tasks-index.sqlite` 自动解析该目录的 remote workspace identity 与 project id；若该 cwd 还不是桌面端项目（remote host 会以 `project.remote-project-required` 拒绝），`ac` 通过 `project` channel 自动把它注册为项目后重试（`AC_ZCODE_AUTO_PROJECT=0` 可关闭）。自动注册的项目会出现在桌面端项目列表，不需要时可在桌面端删除。
 
 ## 配置文件
 
