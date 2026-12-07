@@ -187,11 +187,16 @@ class SessionStore:
         return [self._record(row) for row in rows]
 
     def current_for_cwd(self, cwd: str) -> SessionRecord | None:
-        """单机编排的兜底：同 cwd 最近活动且未交接的会话。"""
+        """单机编排的兜底：同 cwd 最近 10 分钟内仍在运行的会话。
+
+        只接受 running/starting，避免把几天前的 idle 会话误认成当前会话
+        （hook 身份注入与 goal 兜底都依赖这个约束）。
+        """
         with closing(self._connect()) as connection:
             row = connection.execute(
                 "SELECT * FROM sessions "
-                "WHERE cwd = ? AND status <> 'handoff' "
+                "WHERE cwd = ? AND status IN ('running','starting') "
+                "AND updated_at >= strftime('%Y-%m-%dT%H:%M:%SZ','now','-10 minutes') "
                 "ORDER BY updated_at DESC LIMIT 1",
                 (cwd,),
             ).fetchone()
