@@ -401,10 +401,10 @@ def _resolve_cwd(requested: str | None, stored: str | None, backend: str | None 
     if env_cwd:
         return str(Path(env_cwd).expanduser().resolve())
     if backend == "zcode":
-        # ZCode 会话要落在桌面端已注册项目里才能实时可见；~/.agents 是 server
-        # 上的规约主仓库（2026-11 起已从 ~/.cursor 迁移），作为不传 --cwd
-        # 时的稳定默认，避免受执行目录影响。
-        default = Path.home() / ".agents"
+        # ZCode 会话要落在桌面端已注册项目里才能实时可见。默认沿用作者环境的
+        # ~/.agents，可用 AC_ZCODE_DEFAULT_CWD 改成任意项目目录。
+        configured = os.environ.get("AC_ZCODE_DEFAULT_CWD", "").strip()
+        default = Path(configured or "~/.agents")
     elif backend == "codex":
         default = Path.home() / "work"
     else:
@@ -457,8 +457,7 @@ def _normalize_model(model: str | None, backend: str | None = None) -> str:
         return DEFAULT_MODEL
     if backend == "codex":
         return value
-    if value.startswith("kilo/"):
-        value = value[len("kilo/") :]
+    value = value.removeprefix("kilo/")
     return value if "/" in value else f"gateway/{value}"
 
 

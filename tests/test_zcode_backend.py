@@ -7,10 +7,10 @@ from unittest import mock
 
 from agent_call.zcode_backend import (
     ZCodeBackend,
-    _Reader,
     _message_role,
     _message_text,
     _model_selection,
+    _Reader,
     _serialize,
     _session_id,
 )
@@ -68,8 +68,8 @@ class FakeCoreSocket:
 class SerializationTests(unittest.TestCase):
     def test_round_trip_values(self):
         value = {
-            "workspacePath": "/root/.cursor",
-            "workspaceIdentity": "remote:server:x:/root/.cursor",
+            "workspacePath": "/srv/project",
+            "workspaceIdentity": "remote:server:x:/srv/project",
             "counting": 7,
             "flags": [True, False, None],
         }
@@ -139,7 +139,6 @@ class HelperTests(unittest.TestCase):
             )
 
     def test_model_provider_resolved_from_config(self):
-        import json
         import tempfile
 
         payload = {
@@ -189,7 +188,7 @@ class HelperTests(unittest.TestCase):
 
 
 class BackendFlowTests(unittest.TestCase):
-    def _backend(self, responder, *, workspace_identity="remote:server:t:/root/.cursor"):
+    def _backend(self, responder, *, workspace_identity="remote:server:t:/srv/project"):
         env = {
             "AC_ZCODE_WORKSPACE_IDENTITY": workspace_identity,
             "AC_ZCODE_PROJECT_ID": "proj_1",
@@ -227,7 +226,7 @@ class BackendFlowTests(unittest.TestCase):
 
         backend, socket = self._backend(responder)
         with mock.patch("agent_call.zcode_backend.time.sleep", return_value=None):
-            result = backend.run("hi", backend_session_id=None, cwd="/root/.cursor", model="")
+            result = backend.run("hi", backend_session_id=None, cwd="/srv/project", model="")
         self.assertEqual(result.backend_session_id, "sess_new")
         self.assertEqual(result.text, "收到")
         methods = [method for method, _ in socket.requests]
@@ -235,11 +234,11 @@ class BackendFlowTests(unittest.TestCase):
         create_args = socket.requests[0][1][0]
         self.assertEqual(create_args["projectId"], "proj_1")
         self.assertEqual(create_args["mode"], "yolo")
-        self.assertEqual(create_args["workspacePath"], "/root/.cursor")
+        self.assertEqual(create_args["workspacePath"], "/srv/project")
         send_args = socket.requests[1][1][0]
         self.assertEqual(send_args["mode"], "yolo")
         self.assertEqual(
-            create_args["workspaceIdentity"], "remote:server:t:/root/.cursor"
+            create_args["workspaceIdentity"], "remote:server:t:/srv/project"
         )
 
     def test_existing_session_resumes_without_create(self):
@@ -265,7 +264,7 @@ class BackendFlowTests(unittest.TestCase):
         backend, socket = self._backend(responder)
         with mock.patch("agent_call.zcode_backend.time.sleep", return_value=None):
             result = backend.run(
-                "继续", backend_session_id="sess_old", cwd="/root/.cursor", model=""
+                "继续", backend_session_id="sess_old", cwd="/srv/project", model=""
             )
         self.assertEqual(result.backend_session_id, "sess_old")
         self.assertEqual(result.text, "新")
@@ -301,7 +300,7 @@ class BackendFlowTests(unittest.TestCase):
         backend, socket = self._backend(responder)
         with mock.patch("agent_call.zcode_backend.time.sleep", return_value=None):
             result = backend.run(
-                "继续", backend_session_id="sess_old", cwd="/root/.cursor", model=""
+                "继续", backend_session_id="sess_old", cwd="/srv/project", model=""
             )
         self.assertEqual(result.backend_session_id, "sess_old")
         self.assertEqual(result.text, "续")
@@ -310,7 +309,7 @@ class BackendFlowTests(unittest.TestCase):
         self.assertNotIn("createSession", methods)
         resume_args = next(args for method, args in socket.requests if method == "resumeSession")[0]
         self.assertEqual(resume_args["sessionId"], "sess_old")
-        self.assertEqual(resume_args["workspacePath"], "/root/.cursor")
+        self.assertEqual(resume_args["workspacePath"], "/srv/project")
 
     def test_resume_failure_falls_back_to_new_session(self):
         def responder(method, args):
@@ -328,7 +327,7 @@ class BackendFlowTests(unittest.TestCase):
         backend._wait_for_turn = lambda *a, **k: ("好", [])  # type: ignore[method-assign]
         with mock.patch("agent_call.zcode_backend.time.sleep", return_value=None):
             result = backend.run(
-                "继续", backend_session_id="sess_old", cwd="/root/.cursor", model=""
+                "继续", backend_session_id="sess_old", cwd="/srv/project", model=""
             )
         self.assertEqual(result.backend_session_id, "sess_new")
         sent = next(args for method, args in socket.requests if method == "sendPrompt")[0]
@@ -353,7 +352,7 @@ class BackendFlowTests(unittest.TestCase):
         backend._project_id = lambda workspace: ""  # type: ignore[method-assign]
         socket = FakeCoreSocket(responder)
         backend._ws = socket
-        workspace = {"workspacePath": "/root/proj/agent-call", "workspaceIdentity": "remote:server:t:/root/proj/agent-call"}
+        workspace = {"workspacePath": "/srv/project", "workspaceIdentity": "remote:server:t:/srv/project"}
         with mock.patch.dict("os.environ", {"AC_ZCODE_AUTO_PROJECT": "1"}, clear=False):
             self.assertEqual(backend._create_session(workspace), "sess_new")
         methods = [method for method, _ in socket.requests]
@@ -362,7 +361,7 @@ class BackendFlowTests(unittest.TestCase):
         retried = socket.requests[-1][1][0]
         self.assertEqual(retried["projectId"], "proj_new")
         save_args = next(args for method, args in socket.requests if method == "saveProject")[0]
-        self.assertEqual(save_args["roots"], ["/root/proj/agent-call"])
+        self.assertEqual(save_args["roots"], ["/srv/project"])
 
     def test_auto_project_disabled_reports_actionable_error(self):
         backend = ZCodeBackend("ws://", timeout=5)
@@ -370,7 +369,7 @@ class BackendFlowTests(unittest.TestCase):
         backend._ws = FakeCoreSocket(
             lambda method, args: RuntimeError("project.remote-project-required")
         )
-        workspace = {"workspacePath": "/root/proj/agent-call", "workspaceIdentity": "remote:server:t:/root/proj/agent-call"}
+        workspace = {"workspacePath": "/srv/project", "workspaceIdentity": "remote:server:t:/srv/project"}
         with mock.patch.dict("os.environ", {"AC_ZCODE_AUTO_PROJECT": "0"}, clear=False):
             with self.assertRaisesRegex(Exception, "AC_ZCODE_PROJECT_ID"):
                 backend._create_session(workspace)

@@ -19,10 +19,11 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any
 
 try:
     import fcntl
@@ -320,7 +321,7 @@ def run_with_retry(
                 timeout=options.timeout,
                 on_event=on_event,
             )
-        except Exception as exc:  # noqa: BLE001 - 统一分类后决定是否重试
+        except Exception as exc:
             interrupted = bool(getattr(exc, "interrupted", False))
             # 用户主动中断不是故障，重试会重复副作用，直接结束。
             retryable = bool(getattr(exc, "retryable", False)) and not interrupted

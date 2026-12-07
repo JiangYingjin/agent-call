@@ -7,13 +7,13 @@ import json
 import os
 import subprocess
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from .codex_backend import CodexBackend
 from .credentials import read_credential
 from .errors import (
     BackendError,
@@ -50,6 +50,7 @@ class KiloBackend:
     def __init__(self, server_url: str, timeout: float = 0):
         self.server_url = server_url
         self.timeout = timeout
+        self.binary = os.environ.get("AC_KILO_BIN", "kilo").strip() or "kilo"
         self.username = os.environ.get("AC_KILO_USERNAME", "kilo")
         # Kilo 的 systemd 服务默认密码是 kilo；使用独立变量，避免当前
         # 交互式 Kilo 客户端注入的同名变量污染 headless 调用。
@@ -87,7 +88,7 @@ class KiloBackend:
                 raise BackendError("Kilo 创建 session 后没有返回 id")
 
         command = [
-            "kilo",
+            self.binary,
             "run",
             "--format",
             "json",

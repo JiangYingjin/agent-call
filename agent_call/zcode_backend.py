@@ -30,7 +30,12 @@ except ImportError:  # pragma: no cover - exercised in an unprovisioned environm
     websocket = None  # type: ignore[assignment]
 
 from .backends import BackendError, BackendResult, EventCallback, _is_interruption_text
-from .errors import BackendTimeout, ConnectionFailed, RetryableBackendError, StreamInterrupted
+from .errors import (
+    BackendTimeout,
+    ConnectionFailed,
+    RetryableBackendError,
+    StreamInterrupted,
+)
 
 CHANNEL = "zcode-agent"
 TASK_CHANNEL = "zcode-task"
@@ -119,7 +124,7 @@ class ZCodeBackend:
         finally:
             helper._close()
 
-    def _spawn_helper(self) -> "ZCodeBackend":
+    def _spawn_helper(self) -> ZCodeBackend:
         """为中断单独建连；测试可覆写为共享假连接。"""
 
         return ZCodeBackend(self.server_url)

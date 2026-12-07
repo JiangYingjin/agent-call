@@ -16,10 +16,10 @@ import os
 import sqlite3
 import time
 import uuid
+from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
 
 try:
     import fcntl
@@ -87,10 +87,9 @@ class SessionInbox:
         return connection
 
     def _initialize(self) -> None:
-        with closing(self._connect()) as connection:
-            with connection:
-                connection.execute(
-                    """
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                """
                     CREATE TABLE IF NOT EXISTS session_input (
                         id TEXT PRIMARY KEY,
                         conversation_id TEXT NOT NULL,
@@ -105,35 +104,35 @@ class SessionInbox:
                         job_id TEXT
                     )
                     """
-                )
-                connection.execute(
-                    """
+            )
+            connection.execute(
+                """
                     CREATE UNIQUE INDEX IF NOT EXISTS session_input_seq_idx
                     ON session_input(conversation_id, seq)
                     """
-                )
-                connection.execute(
-                    """
+            )
+            connection.execute(
+                """
                     CREATE INDEX IF NOT EXISTS session_input_status_idx
                     ON session_input(conversation_id, status, seq)
                     """
+            )
+            # 增量迁移：老库没有 priority/kind 两列，补上后用默认值
+            # 保持既有消息的顺序语义（普通消息 priority=0）。
+            columns = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(session_input)")
+            }
+            if "priority" not in columns:
+                connection.execute(
+                    "ALTER TABLE session_input "
+                    "ADD COLUMN priority INTEGER NOT NULL DEFAULT 0"
                 )
-                # 增量迁移：老库没有 priority/kind 两列，补上后用默认值
-                # 保持既有消息的顺序语义（普通消息 priority=0）。
-                columns = {
-                    row[1]
-                    for row in connection.execute("PRAGMA table_info(session_input)")
-                }
-                if "priority" not in columns:
-                    connection.execute(
-                        "ALTER TABLE session_input "
-                        "ADD COLUMN priority INTEGER NOT NULL DEFAULT 0"
-                    )
-                if "kind" not in columns:
-                    connection.execute(
-                        "ALTER TABLE session_input "
-                        "ADD COLUMN kind TEXT NOT NULL DEFAULT 'normal'"
-                    )
+            if "kind" not in columns:
+                connection.execute(
+                    "ALTER TABLE session_input "
+                    "ADD COLUMN kind TEXT NOT NULL DEFAULT 'normal'"
+                )
 
     @staticmethod
     def _message(row: sqlite3.Row | None) -> InboxMessage | None:
@@ -280,69 +279,64 @@ class SessionInbox:
     # ---- 状态迁移 ----
 
     def mark_running(self, message_id: str, *, job_id: str | None = None) -> bool:
-        with closing(self._connect()) as connection:
-            with connection:
-                cursor = connection.execute(
-                    """
+        with closing(self._connect()) as connection, connection:
+            cursor = connection.execute(
+                """
                     UPDATE session_input
                     SET status = ?, started_at = ?, job_id = ?
                     WHERE id = ? AND status = ?
                     """,
-                    (RUNNING, _now(), job_id, message_id, PENDING),
-                )
+                (RUNNING, _now(), job_id, message_id, PENDING),
+            )
         return cursor.rowcount == 1
 
     def mark_done(self, message_id: str, result_text: str) -> None:
-        with closing(self._connect()) as connection:
-            with connection:
-                connection.execute(
-                    """
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                """
                     UPDATE session_input
                     SET status = ?, result_text = ?, ended_at = ?, error = NULL
                     WHERE id = ?
                     """,
-                    (DONE, result_text, _now(), message_id),
-                )
+                (DONE, result_text, _now(), message_id),
+            )
 
     def mark_failed(self, message_id: str, error: str) -> None:
-        with closing(self._connect()) as connection:
-            with connection:
-                connection.execute(
-                    """
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                """
                     UPDATE session_input
                     SET status = ?, error = ?, ended_at = ?
                     WHERE id = ?
                     """,
-                    (FAILED, error[:4000], _now(), message_id),
-                )
+                (FAILED, error[:4000], _now(), message_id),
+            )
 
     def mark_interrupted(self, message_id: str, reason: str) -> None:
         """用户主动中断：与失败区分，不触发 stop_on_error，也不算失败轮次。"""
 
-        with closing(self._connect()) as connection:
-            with connection:
-                connection.execute(
-                    """
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                """
                     UPDATE session_input
                     SET status = ?, error = ?, ended_at = ?
                     WHERE id = ?
                     """,
-                    (INTERRUPTED, reason[:4000], _now(), message_id),
-                )
+                (INTERRUPTED, reason[:4000], _now(), message_id),
+            )
 
     def cancel_pending(self, conversation_id: str, *, reason: str = "cancelled by ac stop") -> int:
         """把同会话所有 pending 消息标记为 cancelled（ac stop --discard-pending）。"""
 
-        with closing(self._connect()) as connection:
-            with connection:
-                cursor = connection.execute(
-                    """
+        with closing(self._connect()) as connection, connection:
+            cursor = connection.execute(
+                """
                     UPDATE session_input
                     SET status = ?, error = ?, ended_at = ?
                     WHERE conversation_id = ? AND status = ?
                     """,
-                    (CANCELLED, reason, _now(), conversation_id, PENDING),
-                )
+                (CANCELLED, reason, _now(), conversation_id, PENDING),
+            )
         return cursor.rowcount
 
     def fail_stale_running(self, conversation_id: str, *, reason: str) -> int:
@@ -352,32 +346,30 @@ class SessionInbox:
         需要重试时由人显式使用 ``ac requeue``。
         """
 
-        with closing(self._connect()) as connection:
-            with connection:
-                cursor = connection.execute(
-                    """
+        with closing(self._connect()) as connection, connection:
+            cursor = connection.execute(
+                """
                     UPDATE session_input
                     SET status = ?, error = ?, ended_at = ?
                     WHERE conversation_id = ? AND status = ?
                     """,
-                    (FAILED, reason, _now(), conversation_id, RUNNING),
-                )
+                (FAILED, reason, _now(), conversation_id, RUNNING),
+            )
         return cursor.rowcount
 
     def requeue(self, message_id: str) -> InboxMessage:
-        with closing(self._connect()) as connection:
-            with connection:
-                cursor = connection.execute(
-                    """
+        with closing(self._connect()) as connection, connection:
+            cursor = connection.execute(
+                """
                     UPDATE session_input
                     SET status = ?, started_at = NULL, ended_at = NULL,
                         result_text = NULL, error = NULL
                     WHERE id = ? AND status IN (?, ?, ?, ?)
                     """,
-                    (PENDING, message_id, FAILED, INTERRUPTED, CANCELLED, DONE),
-                )
-                if cursor.rowcount != 1:
-                    raise ValueError(f"消息不可重新入队：{message_id}")
+                (PENDING, message_id, FAILED, INTERRUPTED, CANCELLED, DONE),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError(f"消息不可重新入队：{message_id}")
         message = self.get(message_id)
         assert message is not None
         return message

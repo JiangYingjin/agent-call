@@ -16,6 +16,7 @@ from typing import Any
 
 from .config import load_config
 from .continuation import DEFAULT_HANDOFF_TOKENS, continue_session
+from .control import INTERRUPT, STEER, SessionControl
 from .events import format_event
 from .handoff import (
     CONTINUE,
@@ -26,7 +27,6 @@ from .handoff import (
     perform_handoff,
     resolve_remaining_turns,
 )
-from .control import INTERRUPT, STEER, SessionControl
 from .inbox import STEER as STEER_KIND
 from .inbox import (
     TERMINAL,
@@ -70,6 +70,14 @@ CONTROL_COMMANDS = (
     "busy",
 )
 DEFAULT_BACKEND = "opencode"
+# 后端入口只通过命令行、环境变量或配置文件提供；不在代码里写死本机地址。
+_SERVER_ENV = {
+    "kilo": "AC_KILO_SERVER",
+    "opencode": "AC_OPENCODE_SERVER",
+    "codex": "AC_CODEX_SERVER",
+    "zcode": "AC_ZCODE_SERVER",
+}
+_MODEL_ENV = {"codex": "AC_CODEX_MODEL", "zcode": "AC_ZCODE_MODEL"}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -157,19 +165,24 @@ def _run_agent_command(argv: list[str]) -> int:
     prompt = _read_prompt(args)
     config = load_config()
     backend = _pick(args.backend, "AC_BACKEND", config.backend)
+    effective_backend = backend or DEFAULT_BACKEND
     cwd = _pick(args.cwd, "AC_CWD", config.cwd)
+    model = _pick_model(args.model, effective_backend, config)
+    server = _pick_server(args.server, effective_backend, config)
     retries = max(0, args.retry or 0)
     detach = config.detach_default if args.detach is None else args.detach
 
     if detach:
-        return _start_detached(args, prompt, backend=backend, cwd=cwd, retries=retries)
+        return _start_detached(
+            args, prompt, backend=backend, model=model, cwd=cwd, server=server, retries=retries
+        )
 
     options = RunOptions(
         session_id=args.session_id,
         backend=backend,
-        model=args.model,
+        model=model,
         cwd=cwd,
-        server_url=args.server,
+        server_url=server,
         timeout=args.timeout,
         retries=retries,
     )
@@ -209,21 +222,47 @@ def _pick(cli_value: str | None, env_name: str, config_value: str | None) -> str
     return config_value
 
 
+def _pick_model(cli_value: str | None, backend: str, config: Any) -> str | None:
+    """解析默认模型；运行时自己会读取后端专属环境变量，这里只补配置文件层。"""
+
+    if cli_value:
+        return cli_value
+    specific = _MODEL_ENV.get(backend)
+    if specific and os.environ.get(specific, "").strip():
+        return None
+    if os.environ.get("AC_MODEL", "").strip():
+        return None
+    return config.model
+
+
+def _pick_server(cli_value: str | None, backend: str, config: Any) -> str | None:
+    """解析后端服务地址；环境变量优先于配置文件，未设置时返回 None 交给运行时默认值。"""
+
+    if cli_value:
+        return cli_value
+    env_name = _SERVER_ENV.get(backend)
+    if env_name and os.environ.get(env_name, "").strip():
+        return None
+    return config.servers.get(backend)
+
+
 def _start_detached(
     args: argparse.Namespace,
     prompt: str,
     *,
     backend: str | None,
+    model: str | None,
     cwd: str | None,
+    server: str | None,
     retries: int,
 ) -> int:
     session_id = _resolve_session_id(args.session_id)
     spec = JobSpec(
         session_id=session_id,
         backend=backend or DEFAULT_BACKEND,
-        model=args.model or "",
+        model=model or "",
         cwd=cwd or "",
-        server_url=args.server or "",
+        server_url=server or "",
         timeout=args.timeout,
         retries=retries,
         verbose=args.verbose,
@@ -537,13 +576,16 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     session_id = _resolve_session_id(args.session_id)
     config = load_config()
     backend = _pick(args.backend, "AC_BACKEND", config.backend)
+    effective_backend = backend or DEFAULT_BACKEND
     cwd = _pick(args.cwd, "AC_CWD", config.cwd)
+    model = _pick_model(args.model, effective_backend, config)
+    server = _pick_server(args.server, effective_backend, config)
     record = prepare_session(
         session_id,
         backend=backend,
-        model=args.model,
+        model=model,
         cwd=cwd,
-        server_url=args.server,
+        server_url=server,
         goal_id=getattr(args, "goal", None),
     )
     if driver_alive(session_id):

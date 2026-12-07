@@ -6,10 +6,10 @@ import hashlib
 import os
 import sqlite3
 import time
+from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
 
 try:
     import fcntl
@@ -60,10 +60,9 @@ class SessionStore:
         return connection
 
     def _initialize(self) -> None:
-        with closing(self._connect()) as connection:
-            with connection:
-                connection.execute(
-                    """
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                """
                     CREATE TABLE IF NOT EXISTS sessions (
                         conversation_id TEXT PRIMARY KEY,
                         backend TEXT NOT NULL,
@@ -79,24 +78,24 @@ class SessionStore:
                         root_session_id TEXT
                     )
                     """
-                )
-                columns = {
-                    row[1]
-                    for row in connection.execute("PRAGMA table_info(sessions)")
-                }
-                if "goal_id" not in columns:
-                    connection.execute("ALTER TABLE sessions ADD COLUMN goal_id TEXT")
-                if "root_session_id" not in columns:
-                    connection.execute(
-                        "ALTER TABLE sessions ADD COLUMN root_session_id TEXT"
-                    )
+            )
+            columns = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(sessions)")
+            }
+            if "goal_id" not in columns:
+                connection.execute("ALTER TABLE sessions ADD COLUMN goal_id TEXT")
+            if "root_session_id" not in columns:
                 connection.execute(
-                    "CREATE INDEX IF NOT EXISTS sessions_backend_idx "
-                    "ON sessions(backend_session_id)"
+                    "ALTER TABLE sessions ADD COLUMN root_session_id TEXT"
                 )
-                connection.execute(
-                    "CREATE INDEX IF NOT EXISTS sessions_goal_idx ON sessions(goal_id)"
-                )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS sessions_backend_idx "
+                "ON sessions(backend_session_id)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS sessions_goal_idx ON sessions(goal_id)"
+            )
 
     def get(self, conversation_id: str) -> SessionRecord | None:
         with closing(self._connect()) as connection:
@@ -118,20 +117,19 @@ class SessionStore:
         root_session_id: str | None = None,
     ) -> SessionRecord:
         now = _now()
-        with closing(self._connect()) as connection:
-            with connection:
-                connection.execute(
-                    """
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                """
                     INSERT INTO sessions
                         (conversation_id, backend, cwd, model, server_url, status,
                          created_at, updated_at, goal_id, root_session_id)
                     VALUES (?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?)
                     """,
-                    (
-                        conversation_id, backend, cwd, model, server_url, now, now,
-                        goal_id, root_session_id or conversation_id,
-                    ),
-                )
+                (
+                    conversation_id, backend, cwd, model, server_url, now, now,
+                    goal_id, root_session_id or conversation_id,
+                ),
+            )
         record = self.get(conversation_id)
         assert record is not None
         return record
@@ -156,14 +154,13 @@ class SessionStore:
             changes["goal_id"] = goal_id
         assignments = ", ".join(f"{key} = ?" for key in changes)
         values = [*changes.values(), conversation_id]
-        with closing(self._connect()) as connection:
-            with connection:
-                cursor = connection.execute(
-                    f"UPDATE sessions SET {assignments} WHERE conversation_id = ?",
-                    values,
-                )
-                if cursor.rowcount != 1:
-                    raise KeyError(f"会话不存在：{conversation_id}")
+        with closing(self._connect()) as connection, connection:
+            cursor = connection.execute(
+                f"UPDATE sessions SET {assignments} WHERE conversation_id = ?",
+                values,
+            )
+            if cursor.rowcount != 1:
+                raise KeyError(f"会话不存在：{conversation_id}")
         record = self.get(conversation_id)
         assert record is not None
         return record

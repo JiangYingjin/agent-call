@@ -11,8 +11,9 @@ import json
 import os
 import socket
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 try:
     import websocket
@@ -79,7 +80,7 @@ class CodexBackend:
         finally:
             helper._close()
 
-    def _spawn_helper(self) -> "CodexBackend":
+    def _spawn_helper(self) -> CodexBackend:
         """中断用独立连接；测试可覆写为共享假连接。"""
 
         return CodexBackend(self.server_url, timeout=min(self.timeout, 15))

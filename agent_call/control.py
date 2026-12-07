@@ -71,10 +71,9 @@ class SessionControl:
         return connection
 
     def _initialize(self) -> None:
-        with closing(self._connect()) as connection:
-            with connection:
-                connection.execute(
-                    """
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                """
                     CREATE TABLE IF NOT EXISTS session_control (
                         conversation_id TEXT PRIMARY KEY,
                         interrupt_seq INTEGER NOT NULL DEFAULT 0,
@@ -89,7 +88,7 @@ class SessionControl:
                         updated_at TEXT NOT NULL DEFAULT ''
                     )
                     """
-                )
+            )
 
     # ---- 查询 ----
 
@@ -193,22 +192,20 @@ class SessionControl:
     def clear_stop(self, conversation_id: str) -> None:
         """清理未消费的停止请求（没有驱动/活动回合时使用）。"""
 
-        with closing(self._connect()) as connection:
-            with connection:
-                connection.execute(
-                    "UPDATE session_control SET stop_seq = 0, stop_at = '', "
-                    "updated_at = ? WHERE conversation_id = ?",
-                    (_now(), conversation_id),
-                )
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                "UPDATE session_control SET stop_seq = 0, stop_at = '', "
+                "updated_at = ? WHERE conversation_id = ?",
+                (_now(), conversation_id),
+            )
 
     def set_active(
         self, conversation_id: str, message_id: str, pid: int | None = None
     ) -> None:
         now = _now()
-        with closing(self._connect()) as connection:
-            with connection:
-                connection.execute(
-                    """
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                """
                     INSERT INTO session_control
                         (conversation_id, active_message_id, active_pid,
                          active_started_at, updated_at)
@@ -219,34 +216,33 @@ class SessionControl:
                         active_started_at = excluded.active_started_at,
                         updated_at = excluded.updated_at
                     """,
-                    (
-                        conversation_id,
-                        message_id,
-                        int(pid if pid is not None else os.getpid()),
-                        now,
-                        now,
-                    ),
-                )
+                (
+                    conversation_id,
+                    message_id,
+                    int(pid if pid is not None else os.getpid()),
+                    now,
+                    now,
+                ),
+            )
 
     def clear_active(self, conversation_id: str, message_id: str | None = None) -> None:
         """清除活动回合；传入 message_id 时只清匹配的那一条，避免误清下一轮。"""
 
-        with closing(self._connect()) as connection:
-            with connection:
-                if message_id:
-                    connection.execute(
-                        "UPDATE session_control SET active_message_id = '', "
-                        "active_pid = 0, active_started_at = '', updated_at = ? "
-                        "WHERE conversation_id = ? AND active_message_id = ?",
-                        (_now(), conversation_id, message_id),
-                    )
-                else:
-                    connection.execute(
-                        "UPDATE session_control SET active_message_id = '', "
-                        "active_pid = 0, active_started_at = '', updated_at = ? "
-                        "WHERE conversation_id = ?",
-                        (_now(), conversation_id),
-                    )
+        with closing(self._connect()) as connection, connection:
+            if message_id:
+                connection.execute(
+                    "UPDATE session_control SET active_message_id = '', "
+                    "active_pid = 0, active_started_at = '', updated_at = ? "
+                    "WHERE conversation_id = ? AND active_message_id = ?",
+                    (_now(), conversation_id, message_id),
+                )
+            else:
+                connection.execute(
+                    "UPDATE session_control SET active_message_id = '', "
+                    "active_pid = 0, active_started_at = '', updated_at = ? "
+                    "WHERE conversation_id = ?",
+                    (_now(), conversation_id),
+                )
 
     # ---- 判定辅助 ----
 

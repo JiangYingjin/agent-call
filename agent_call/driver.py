@@ -14,23 +14,19 @@ import os
 import signal
 import sys
 import time
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
 from .control import SessionControl
 from .events import format_event
 from .inbox import (
-    DONE,
-    FAILED,
-    INTERRUPTED,
-    PENDING,
-    RUNNING,
     InboxMessage,
     SessionInbox,
     driver_lock,
 )
-from .jobs import Job, now_iso, reconcile
+from .jobs import Job, now_iso
 from .runtime import prepare_session, run_agent
 
 Runner = Callable[[str], Any]
@@ -227,7 +223,7 @@ def _driver_runner(
         on_event = None
         if verbose:
 
-            def on_event(event: dict[str, Any]) -> None:  # noqa: F811
+            def on_event(event: dict[str, Any]) -> None:
                 for line in format_event(event):
                     print(line, file=sys.stderr, flush=True)
 
