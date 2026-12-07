@@ -273,6 +273,67 @@ class BackendFlowTests(unittest.TestCase):
         self.assertNotIn("createSession", methods)
         self.assertEqual(methods[0], "readSession")
 
+    def test_unloaded_session_is_resumed_before_sending(self):
+        old_messages = [
+            {"info": {"role": "assistant"}, "parts": [{"type": "text", "text": "旧"}]},
+        ]
+        new_messages = old_messages + [
+            {"info": {"role": "assistant"}, "parts": [{"type": "text", "text": "续"}]},
+        ]
+        state = {"reads": 0, "sends": 0}
+
+        def responder(method, args):
+            if method == "readSession":
+                state["reads"] += 1
+                if state["reads"] == 1:
+                    return RuntimeError("Session runtime is not ready")
+                return {
+                    "projection": {"status": "idle"},
+                    "messages": new_messages if state["sends"] else old_messages,
+                }
+            if method == "resumeSession":
+                return {"session": {"sessionId": "sess_old"}, "messages": old_messages}
+            if method == "sendPrompt":
+                state["sends"] += 1
+                return {"accepted": True}
+            raise AssertionError(method)
+
+        backend, socket = self._backend(responder)
+        with mock.patch("agent_call.zcode_backend.time.sleep", return_value=None):
+            result = backend.run(
+                "继续", backend_session_id="sess_old", cwd="/root/.cursor", model=""
+            )
+        self.assertEqual(result.backend_session_id, "sess_old")
+        self.assertEqual(result.text, "续")
+        methods = [method for method, _ in socket.requests]
+        self.assertIn("resumeSession", methods)
+        self.assertNotIn("createSession", methods)
+        resume_args = next(args for method, args in socket.requests if method == "resumeSession")[0]
+        self.assertEqual(resume_args["sessionId"], "sess_old")
+        self.assertEqual(resume_args["workspacePath"], "/root/.cursor")
+
+    def test_resume_failure_falls_back_to_new_session(self):
+        def responder(method, args):
+            if method == "readSession":
+                return RuntimeError("Session runtime is not ready")
+            if method == "resumeSession":
+                return RuntimeError("resume not supported")
+            if method == "createSession":
+                return {"session": {"sessionId": "sess_new"}}
+            if method == "sendPrompt":
+                return {"accepted": True}
+            raise AssertionError(method)
+
+        backend, socket = self._backend(responder)
+        backend._wait_for_turn = lambda *a, **k: ("好", [])  # type: ignore[method-assign]
+        with mock.patch("agent_call.zcode_backend.time.sleep", return_value=None):
+            result = backend.run(
+                "继续", backend_session_id="sess_old", cwd="/root/.cursor", model=""
+            )
+        self.assertEqual(result.backend_session_id, "sess_new")
+        sent = next(args for method, args in socket.requests if method == "sendPrompt")[0]
+        self.assertTrue(sent["content"].startswith("[ac-resume]"))
+
     def test_remote_workspace_without_project_registers_and_retries(self):
         calls = {"create": 0}
 

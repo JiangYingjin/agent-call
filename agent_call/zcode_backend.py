@@ -144,29 +144,40 @@ class ZCodeBackend:
                 try:
                     base_count = len(self._read_messages(workspace, session_id))
                 except BackendError as exc:
-                    if "not active" not in str(exc).lower():
+                    if not _is_inactive_error(exc):
                         raise
-                    # ZCode 回合结束后会把 session 从 runtime 卸下，旧 ingress
-                    # 通道没有 resume 方法；退化为新建 backend session，并由
-                    # 调用方（goal/continue prompt）携带目标与下一步。
-                    session_id = self._create_session(workspace)
-                    resumed_fresh = True
+                    # 回合结束后 core 会把 session 从 runtime 卸下。先
+                    # resumeSession 把原会话连同消息历史捞回来（上下文不丢）；
+                    # 只有 resume 也失败才新建会话，由调用方 prompt 自带目标。
+                    if self._resume_session(workspace, session_id):
+                        base_count = len(self._read_messages(workspace, session_id))
+                    else:
+                        session_id = self._create_session(workspace)
+                        resumed_fresh = True
             else:
                 session_id = self._create_session(workspace)
             self._active_session_id = session_id
-            try:
-                self._send_prompt(workspace, session_id, prompt, model)
-            except BackendError as exc:
-                if resumed_fresh or "not active" not in str(exc).lower():
-                    raise
-                session_id = self._create_session(workspace)
-                base_count = 0
-                self._active_session_id = session_id
-                self._send_prompt(
-                    workspace, session_id,
-                    "[ac-resume] 上一 backend session 已不活跃，本回合在新会话继续。\n" + prompt,
-                    model,
+            text = prompt
+            if resumed_fresh:
+                text = (
+                    "[ac-resume] 上一 backend session 已不活跃，本回合在新会话继续。\n" + prompt
                 )
+            try:
+                self._send_prompt(workspace, session_id, text, model)
+            except BackendError as exc:
+                if not _is_inactive_error(exc):
+                    raise
+                if self._resume_session(workspace, session_id):
+                    self._send_prompt(workspace, session_id, text, model)
+                else:
+                    session_id = self._create_session(workspace)
+                    base_count = 0
+                    self._active_session_id = session_id
+                    self._send_prompt(
+                        workspace, session_id,
+                        "[ac-resume] 上一 backend session 已不活跃，本回合在新会话继续。\n" + prompt,
+                        model,
+                    )
             text, events = self._wait_for_turn(workspace, session_id, base_count, on_event)
         finally:
             self._active_session_id = ""
@@ -365,6 +376,31 @@ class ZCodeBackend:
         if not project_id:
             raise BackendError(f"cwd={path} 自动注册 ZCode 项目后没有返回项目 ID")
         return project_id
+
+    def _resume_session(self, workspace: dict[str, Any], session_id: str) -> bool:
+        """把已卸下的 backend session 连消息历史一起恢复到 runtime。
+
+        ZCode 4.1.2 的 ``zcode-agent`` 通道提供 ``resumeSession``（旧版没有，
+        这也是 ac 早期直接新建会话的原因）。恢复失败不要抛，交给调用方决定
+        是否降级新建会话。
+        """
+
+        params: dict[str, Any] = dict(workspace)
+        params["sessionId"] = session_id
+        try:
+            snapshot = self._call("resumeSession", [params], timeout=120)
+        except (BackendError, BackendTimeout, ConnectionFailed):
+            return False
+        if not isinstance(snapshot, dict):
+            return False
+        self._model_catalog = _model_catalog(snapshot) or self._model_catalog
+        print(
+            f"[ac] ZCode resume session={session_id} "
+            f"messages={len(snapshot.get('messages') or [])}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return True
 
     def _send_prompt(
         self,
@@ -915,6 +951,21 @@ def _is_socket_timeout(exc: BaseException) -> bool:
         return True
     name = type(exc).__name__.lower()
     return "timeout" in name or "timed out" in str(exc).lower()
+
+
+_INACTIVE_MARKERS = (
+    "not active",
+    "not ready",
+    "session not found",
+    "session runtime is not ready",
+)
+
+
+def _is_inactive_error(exc: BaseException) -> bool:
+    """core 卸下会话后 readSession/sendPrompt 的报错，可尝试 resumeSession。"""
+
+    text = str(exc).lower()
+    return any(marker in text for marker in _INACTIVE_MARKERS)
 
 
 def _error_text(payload: Any) -> str:
