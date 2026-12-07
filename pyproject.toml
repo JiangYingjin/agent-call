@@ -1,15 +1,40 @@
 [project]
 name = "agent-call"
 version = "0.1.0"
-description = "Minimal stateful Agent primitive for Kilo, OpenCode, and Codex app-server"
+description = "Stateful Agent primitive: map stable session IDs onto Kilo, OpenCode, Codex app-server, or ZCode core sessions"
+readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.10"
+authors = [{ name = "Yingjin JIANG", email = "i@JYJ.cx" }]
+keywords = ["agent", "agent-cli", "session", "kilo", "opencode", "codex", "zcode"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Environment :: Console",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Utilities",
+]
 dependencies = [
     "websocket-client>=1.8,<2",
 ]
 
+[project.urls]
+Homepage = "https://github.com/JiangYingjin/agent-call"
+Repository = "https://github.com/JiangYingjin/agent-call"
+Issues = "https://github.com/JiangYingjin/agent-call/issues"
+
 [project.scripts]
 ac = "agent_call.cli:main"
 agent-call = "agent_call.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
 
 [build-system]
 requires = ["hatchling"]

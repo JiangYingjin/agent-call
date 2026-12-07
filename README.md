@@ -1,25 +1,76 @@
 # agent-call / `ac`
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 `ac` 是一个最小的有状态 Agent 调用原语：它把稳定的外层会话 ID 映射到 Kilo、OpenCode、Codex app-server 或 ZCode core 的具体会话，并让同一会话可以跨进程连续执行。
 
 ## 安装
 
 ```bash
-uv tool install --editable ~/proj/agent-call
+git clone https://github.com/JiangYingjin/agent-call.git
+cd agent-call
+uv tool install --editable .
 ```
 
-前置条件：
+开发时可用 `uv run --with pytest pytest`，或先 `uv sync --group dev` 再 `uv run pytest`。
 
-- Kilo 后端：本机可执行 `kilo`，并连接 `kilo serve`（默认 `http://127.0.0.1:8038`）。
-- OpenCode 后端：本机 OpenCode Web/API 监听 8036，并设置 `OPENCODE_SERVER_PASSWORD`。
-- Codex 后端：本机已有 Codex app-server Unix 控制 socket；默认复用 `~/.codex/app-server-control/app-server-control.sock`，不启动第二个 app-server。
-- ZCode 后端：本机 `~/.zcode/server` 的 core 正在运行（桌面端连接过就会拉起）；`ac` 读取 `run/status.json` 与 `run/ingress-token`，通过 core 的 `/ws` 触发会话。
+## 选择后端（只需一个）
+
+四个后端彼此独立：**只启动你要用的那一个即可工作**，其余后端只有显式 `-b/--backend` 选择时才会连接。下面的环境变量都可以写进 shell 配置或 `~/.config/agent-call/config.json`。
+
+### OpenCode（默认后端）
+
+```bash
+export AC_BACKEND=opencode
+export AC_OPENCODE_SERVER=http://127.0.0.1:8036   # OpenCode Web/API 地址
+export OPENCODE_SERVER_USERNAME=opencode           # 可选，默认 opencode
+export OPENCODE_SERVER_PASSWORD=<your-password>    # 服务端启用了 Basic auth 时必填
+export AC_MODEL=<provider>/<model>                 # 你的 OpenCode provider 与模型，例如 anthropic/claude-sonnet-4
+
+ac --cwd "$PWD" "只回复两个字：收到"
+```
+
+### Kilo
+
+```bash
+export AC_BACKEND=kilo
+export AC_KILO_SERVER=http://127.0.0.1:8038        # kilo serve 地址
+export AC_KILO_BIN=kilo                            # kilo 可执行文件路径
+export AC_KILO_USERNAME=kilo                       # 可选，服务端默认 kilo/kilo
+export AC_KILO_PASSWORD=kilo
+export AC_MODEL=<model>                            # Kilo 服务端提供的模型名
+
+ac --cwd "$PWD" "只回复两个字：收到"
+```
+
+### ZCode（本机装有 ZCode 桌面端时）
+
+```bash
+export AC_BACKEND=zcode
+export AC_ZCODE_SERVER=ws://                       # ws:// 表示从 ~/.zcode/server/run/status.json 自动探测
+export AC_ZCODE_MODEL=<provider>/<model>           # 也可写 model$reasoningLevel
+# token 默认读取 ~/.zcode/server/run/ingress-token；也可用 AC_ZCODE_TOKEN 或 AC_ZCODE_TOKEN_FILE
+
+ac --cwd "$PWD" "只回复两个字：收到"
+```
+
+ZCode 后端会复用常驻 core，不会启动第二个 agent；`--cwd` 指向的目录需要已在 ZCode 桌面端注册为项目（`AC_ZCODE_AUTO_PROJECT=1` 时 ac 会自动注册）。
+
+### Codex（本机装有 Codex app-server 时）
+
+```bash
+export AC_BACKEND=codex
+export AC_CODEX_SERVER=unix://                     # 或 unix:///绝对路径、ws://、wss://
+export AC_CODEX_MODEL=<codex-model>                # 省略时使用 app-server 默认模型
+
+ac --cwd "$PWD" "只回复两个字：收到"
+```
 
 ## 快速开始
 
 ```bash
-# 默认使用 OpenCode；没有会话 ID 时创建新会话
-ac "分析当前项目结构"
+# 没有会话 ID 时创建新会话；-b/--backend 选择上面任一后端
+ac -b opencode -m <provider>/<model> --cwd "$PWD" "分析当前项目结构"
 
 # 显式继续一个 ac 外层会话
 ac -s ac_xxx "根据刚才的分析继续实施"
@@ -32,26 +83,25 @@ ac -s ac_xxx "根据刚才的分析继续实施"
   ac "继续调研并整理结论"
 )
 
-# 选择 OpenCode 8036
-ac --backend opencode --model luna-fast "检查当前项目"
-
 # 选择 Codex app-server；-b 是 --backend 的简写
-ac -b codex --model gpt-5.6-luna "检查当前项目"
+ac -b codex --model <codex-model> "检查当前项目"
 
 # 选择 ZCode core：会话由 core 创建，ZCode 桌面端任务列表实时出现
-ac -b zcode --cwd /root/.cursor "梳理这个项目的状态"
+ac -b zcode --cwd "$PWD" "梳理这个项目的状态"
 
 # 查看 Agent 公开返回的 reasoning、工具调用和生命周期事件
 # 过程信息写 stderr，最终答案仍写 stdout
-ac -v --backend opencode --model luna-fast "检查当前项目"
+ac -v -b opencode -m <provider>/<model> "检查当前项目"
 ```
+
+> 模型名必须匹配所选后端的实际命名：OpenCode 使用 `provider/model`；Kilo 使用服务端模型名；ZCode 使用 `provider/model` 或 `model$level`；Codex 使用 Codex 模型名。仓库里的默认模型值（`gateway/kilo` / `main`）是作者环境的示例别名，换环境时请用 `-m/--model` 或 `AC_MODEL` 覆盖。
 
 ## 后台任务（jobs）
 
 ```bash
 # 立即返回 job id，worker 在独立会话里运行
-ac --detach -b zcode --cwd ~/.agents -s ac_task_1 "整理今天的调研结论"
-ac bg -b zcode --cwd ~/.agents -s ac_task_2 "生成周报草稿"     # 等价别名
+ac --detach -b zcode --cwd "$PWD" -s ac_task_1 "整理今天的调研结论"
+ac bg -b zcode --cwd "$PWD" -s ac_task_2 "生成周报草稿"     # 等价别名
 
 ac jobs                        # 最近任务：id/session/backend/status/耗时
 ac status <job>                # 状态、退出码、session、attempts
@@ -77,7 +127,7 @@ ac interrupt -s <session>      # 中断正在跑的 bg 回合（job -> interrupt
 
 ```bash
 # 1. 初始化会话并拉起常驻驱动（后台 job，立即返回）
-ac serve -s task1 -b zcode --cwd ~/.agents --idle-timeout 3600
+ac serve -s task1 -b zcode --cwd "$PWD" --idle-timeout 3600
 
 # 2. 投递消息；驱动忙时自动排队，不打断当前轮
 ac send -s task1 "第一步：跑完整实验"
@@ -119,13 +169,13 @@ ac should-handoff -s task1 --remaining-turns 5
 ac should-handoff -s task1 --remaining-turns 5 --json
 
 # 常驻驱动在轮次边界自动决策（每轮结束、取下一队列消息前）
-ac serve -s task1 -b zcode --cwd ~/.agents --auto-handoff --remaining-turns 5 \
-  --handoff-intent /root/.agents/intents/<task>/INTENT.md \
-  --handoff-doc /root/.agents/intents/<task>/HANDOFF.md
+ac serve -s task1 -b zcode --cwd "$PWD" --auto-handoff --remaining-turns 5 \
+  --handoff-intent $PWD/intents/<task>/INTENT.md \
+  --handoff-doc $PWD/intents/<task>/HANDOFF.md
 
 # 手工立即交接（不等待阈值）
-ac handoff -s task1 --intent /root/.agents/intents/<task>/INTENT.md \
-  --handoff-doc /root/.agents/intents/<task>/HANDOFF.md
+ac handoff -s task1 --intent $PWD/intents/<task>/INTENT.md \
+  --handoff-doc $PWD/intents/<task>/HANDOFF.md
 ```
 
 判定规则（`zhandoff` 给出数值，ac 只做映射）：
@@ -173,8 +223,10 @@ ac next ...   # 别名
 | `AC_SESSION_ID` | 空 | 默认使用的外层会话 ID |
 | `AC_BACKEND` | `opencode` | 默认后端 |
 | `AC_CWD` | 空 | 未传 `--cwd` 时的默认工作目录（高于后端内置默认） |
-| `AC_MODEL` | `gateway/kilo` | 默认模型；`luna-fast` 会规范化为 `gateway/luna-fast` |
+| `AC_MODEL` | `gateway/kilo`（作者环境示例） | OpenCode/Kilo 默认模型；无 provider 前缀时会规范化为 `gateway/<model>`。换环境请显式覆盖 |
 | `AC_KILO_SERVER` | `http://127.0.0.1:8038` | Kilo 服务地址 |
+| `AC_KILO_BIN` | `kilo` | Kilo CLI 可执行文件 |
+| `AC_KILO_USERNAME` / `AC_KILO_PASSWORD` | `kilo` / `kilo` | Kilo 服务 Basic auth；仅用于 headless 调用 |
 | `AC_OPENCODE_SERVER` | `http://127.0.0.1:8036` | OpenCode 服务地址 |
 | `AC_CODEX_SERVER` | `unix://` | Codex app-server 地址；`unix://` 表示默认 Unix socket，也支持 `unix:///绝对路径`、`ws://`、`wss://` |
 | `AC_CODEX_MODEL` | `default` | Codex 默认模型；省略时交给 app-server 的配置决定 |
@@ -189,20 +241,20 @@ ac next ...   # 别名
 | `AC_ZCODE_AUTO_PROJECT` | `1` | cwd 未注册为 ZCode 项目时自动通过 `project` channel 注册并重试；设 `0` 关闭 |
 | `AC_ZCODE_MODE` | `yolo` | 每条 prompt 的权限模式：`build` / `guarded` / `yolo`（默认完全访问） |
 | `AC_ZCODE_MODEL` | `main` | 默认模型；支持 `provider/model` 或 `model$level` |
+| `AC_ZCODE_DEFAULT_CWD` | `~/.agents` | 未传 `--cwd` 时的 ZCode 默认目录，建议改成你的项目目录 |
 | `AC_ZCODE_REASONING_LEVEL` | 模型目录的 `max` | 覆盖 reasoning level |
 | `AC_ZCODE_PROVIDER` | 空 | `-m` 只给模型名时使用的 providerId |
 | `KILO_SERVER_PASSWORD` | 由 Kilo 读取 | 不由 `ac` 写入或打印 |
-| `OPENCODE_SERVER_USERNAME` | `pass opencode/web/username` 或 `opencode` | OpenCode Basic auth 用户名，环境变量优先 |
-| `OPENCODE_SERVER_PASSWORD` | `pass opencode/web/password` 或空 | OpenCode Basic auth 密码，环境变量优先 |
+| `OPENCODE_SERVER_USERNAME` | `opencode` | OpenCode Basic auth 用户名；环境变量优先，未设置时会尝试 `pass show opencode/web/username` |
+| `OPENCODE_SERVER_PASSWORD` | 空 | OpenCode Basic auth 密码；环境变量优先，未设置时会尝试 `pass show opencode/web/password` |
 
-认证信息只从环境变量或后端自身配置读取，不通过命令行参数传递。
+认证信息只从环境变量、可选的本机 `pass` 条目或后端自身配置读取，不通过命令行参数传递。
 
-当前默认组合为 OpenCode 后端与 `gateway/kilo` 模型。需要调用 `luna-fast` 时显式使用
-`ac --model luna-fast ...`，或设置 `AC_MODEL=luna-fast`。
+`gateway/kilo`、`main`、`luna-fast` 等默认值只是作者环境的示例别名。换到自己的网关或后端时，用 `-m/--model`、`AC_MODEL`（或 `AC_CODEX_MODEL`、`AC_ZCODE_MODEL`）指定真实模型；OpenCode/Kilo 的裸模型名会被规范化为 `gateway/<model>`，如你的 provider 不叫 `gateway`，请直接写 `provider/model`。
 
 Codex 后端的会话默认工作目录是 `~/work`，并把 Codex 返回的 thread ID 写入同一份 SQLite 会话映射；因此后续 `ac -s ...` 会继续原 Codex thread。只要桌面端把该目录识别为 Work 项目，app-server 创建的 thread 会自动出现在该项目中。桌面端排序由其 sidebar 偏好控制，推荐设置 `projects=updated_at`；`ac` 本身不伪造或直接写桌面端私有状态。
 
-ZCode 后端默认使用模型 `main`（reasoning level 为模型目录里的 `max`）、权限模式 `yolo`（完全访问，工具调用无需审批）；纯模型名会从桌面端 `provider_config.json` 反查 provider，也可显式写 `provider/model` 或 `model$level`。ZCode 后端不自己启动 agent，而是复用 core 的 `zcode-agent` channel 创建会话并发送消息；会话由 core 写入 `tasks-index`，因此**ZCode 桌面端的任务列表会实时出现该会话**（实测 4.0.0）。不传 `--cwd` 时默认使用 `~/.agents`（桌面端已注册项目，不随执行目录漂移；2026-12-05 前为 `~/.cursor`）；显式 `--cwd` 与已绑定会话优先。`ac` 会从 `tasks-index.sqlite` 自动解析该目录的 remote workspace identity 与 project id；若该 cwd 还不是桌面端项目（remote host 会以 `project.remote-project-required` 拒绝），`ac` 通过 `project` channel 自动把它注册为项目后重试（`AC_ZCODE_AUTO_PROJECT=0` 可关闭）。自动注册的项目会出现在桌面端项目列表，不需要时可在桌面端删除。
+ZCode 后端默认使用模型 `main`（reasoning level 为模型目录里的 `max`）、权限模式 `yolo`（完全访问，工具调用无需审批）；纯模型名会从桌面端 `provider_config.json` 反查 provider，也可显式写 `provider/model` 或 `model$level`。ZCode 后端不自己启动 agent，而是复用 core 的 `zcode-agent` channel 创建会话并发送消息；会话由 core 写入 `tasks-index`，因此**ZCode 桌面端的任务列表会实时出现该会话**（实测 4.0.0）。不传 `--cwd` 时默认使用 `AC_ZCODE_DEFAULT_CWD`（默认 `~/.agents`，建议改成自己的项目目录）；显式 `--cwd` 与已绑定会话优先。`ac` 会从 `tasks-index.sqlite` 自动解析该目录的 remote workspace identity 与 project id；若该 cwd 还不是桌面端项目（remote host 会以 `project.remote-project-required` 拒绝），`ac` 通过 `project` channel 自动把它注册为项目后重试（`AC_ZCODE_AUTO_PROJECT=0` 可关闭）。自动注册的项目会出现在桌面端项目列表，不需要时可在桌面端删除。
 
 ## 配置文件
 
@@ -229,11 +281,11 @@ export AC_CWD=~/.agents
 
 默认模式将 Agent 文本写入 stdout，会话信息和错误写入 stderr。`--json` 输出单个 JSON 对象，适合 Flow 或其他脚本解析；后端错误（包括流式响应被远程中断、超时、连接失败，以及 OpenCode 将下游 WebSocket 错误伪装成文本的情况）一律退出码非零，并包含外层会话 ID；后台 job 的 `ac wait` 返回 worker 的真实退出码（`ac stop` 为 143/137）。
 
-`-v/--verbose` 会把后端实际返回的公开 reasoning 片段、工具调用、step 状态和结束信息格式化到 stderr；它不保证存在，也不代表模型未公开的隐藏思维链。stdout 仍只保留最终答案，因此可以安全地与管道组合。Kilo 从 JSONL 事件读取过程，OpenCode 通过带 `directory` 参数的全局 SSE `/event` 读取过程。
+`-v/--verbose` 会把后端实际返回的公开 reasoning 片段、工具调用、step 状态和结束信息格式化到 stderr；它不保证存在，也不代表模型未公开的隐藏思维链。stdout 仍只保留最终答案，因此可以安全地与管道组合。Kilo 从 JSONL 事件读取过程；OpenCode 2.x 监听 `/api/event`，1.x 回退带 `directory` 参数的 SSE `/event`。
 
 如果出现上下文串线，先检查是否错误继承了 `AC_SESSION_ID`，以及是否有两个进程同时使用同一个会话。`ac` 会对同一外层会话加锁，并固定其 backend、model、cwd 和 server。
 
-OpenCode 返回 401 时，确认 `pass opencode/web/password` 与 `opencode-web` 一致，或临时用 `OPENCODE_SERVER_PASSWORD` 覆盖；用户名默认是 `opencode`，需要时用 `OPENCODE_SERVER_USERNAME` 覆盖。PM2 中的服务环境不会自动注入到另一个终端进程。
+OpenCode 返回 401 时，确认 `OPENCODE_SERVER_PASSWORD` 与服务端一致（本机装了 `pass` 时会回退读取 `opencode/web/password` 条目）；用户名默认是 `opencode`，需要时用 `OPENCODE_SERVER_USERNAME` 覆盖。由进程管理器启动的服务，其环境变量不会自动注入到另一个终端进程。
 
 ## 技术文档
 
@@ -242,3 +294,4 @@ OpenCode 返回 401 时，确认 `pass opencode/web/password` 与 `opencode-web`
 - [命令参考](docs/COMMANDS.md)
 - [Codex app-server 后端与桌面 Work 项目集成](docs/CODEX.md)
 - [ZCode core channel 后端与桌面可见性](docs/ZCODE.md)
+- [后端选型、基准测试与默认配置](docs/backend-benchmark-and-defaults.md)
