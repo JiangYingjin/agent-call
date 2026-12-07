@@ -139,12 +139,34 @@ class ZCodeBackend:
         try:
             session_id = backend_session_id
             base_count = 0
-            if not session_id:
-                session_id = self._create_session(workspace)
+            resumed_fresh = False
+            if session_id:
+                try:
+                    base_count = len(self._read_messages(workspace, session_id))
+                except BackendError as exc:
+                    if "not active" not in str(exc).lower():
+                        raise
+                    # ZCode 回合结束后会把 session 从 runtime 卸下，旧 ingress
+                    # 通道没有 resume 方法；退化为新建 backend session，并由
+                    # 调用方（goal/continue prompt）携带目标与下一步。
+                    session_id = self._create_session(workspace)
+                    resumed_fresh = True
             else:
-                base_count = len(self._read_messages(workspace, session_id))
+                session_id = self._create_session(workspace)
             self._active_session_id = session_id
-            self._send_prompt(workspace, session_id, prompt, model)
+            try:
+                self._send_prompt(workspace, session_id, prompt, model)
+            except BackendError as exc:
+                if resumed_fresh or "not active" not in str(exc).lower():
+                    raise
+                session_id = self._create_session(workspace)
+                base_count = 0
+                self._active_session_id = session_id
+                self._send_prompt(
+                    workspace, session_id,
+                    "[ac-resume] 上一 backend session 已不活跃，本回合在新会话继续。\n" + prompt,
+                    model,
+                )
             text, events = self._wait_for_turn(workspace, session_id, base_count, on_event)
         finally:
             self._active_session_id = ""
