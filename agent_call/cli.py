@@ -59,6 +59,7 @@ CONTROL_COMMANDS = (
     "send",
     "queue",
     "inbox",
+    "discard",
     "requeue",
     "should-handoff",
     "handoff",
@@ -376,6 +377,8 @@ def _run_control_command(command: str, rest: list[str]) -> int:
         return _cmd_send(args)
     if command == "inbox":
         return _cmd_inbox(args)
+    if command == "discard":
+        return _cmd_discard(args)
     if command == "requeue":
         return _cmd_requeue(args)
     if command == "interrupt":
@@ -465,6 +468,15 @@ def _control_parser(command: str) -> argparse.ArgumentParser:
             "--status",
             choices=("pending", "running", "done", "failed", "interrupted", "cancelled"),
         )
+        parser.add_argument("--json", action="store_true")
+        return parser
+    if command == "discard":
+        parser = argparse.ArgumentParser(
+            prog="ac discard",
+            description="取消会话中排队（pending）的消息，不影响正在执行的回合",
+        )
+        parser.add_argument("-s", "--session", dest="session_id", help="ac 外层会话 ID")
+        parser.add_argument("--reason", default="discarded by ac discard")
         parser.add_argument("--json", action="store_true")
         return parser
     if command == "requeue":
@@ -1138,6 +1150,22 @@ def _cmd_inbox(args: argparse.Namespace) -> int:
                 f"moved={event.get('pending_moved')} "
                 f"src={event.get('zhandoff_bin') or '-'} reason={event.get('reason')}"
             )
+    return 0
+
+
+def _cmd_discard(args: argparse.Namespace) -> int:
+    """取消排队消息。与 `ac stop --discard-pending` 的区别：不碰正在跑的回合。
+
+    控制面 hold 用的是这个语义：冻结后不该再有新回合被拉起，但已经开跑的
+    那一轮让它自然结束，避免中途打断留下半截状态。
+    """
+    session_id = _resolve_session_id(args.session_id)
+    inbox = SessionInbox()
+    discarded = inbox.cancel_pending(session_id, reason=args.reason)
+    if args.json:
+        print(json.dumps({"session_id": session_id, "discarded": discarded}))
+    else:
+        print(f"[ac] 已取消 {discarded} 条排队消息（会话 {session_id}）")
     return 0
 
 
