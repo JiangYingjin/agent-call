@@ -143,6 +143,14 @@ def run_agent(
         watchdog: _InterruptWatchdog | None = None
         active_id = ""
         try:
+            if record is not None and record.status == "handoff":
+                from .handoff import HandoffLog
+
+                target = HandoffLog(store.db_path).latest_target(conversation_id)
+                hint = f"；请改用 {target}" if target else ""
+                raise ValueError(
+                    f"会话 {conversation_id} 已交接{hint}；不要继续调用旧会话"
+                )
             record = _ensure_record(
                 store,
                 conversation_id,
@@ -156,6 +164,12 @@ def run_agent(
             backend_impl = BACKENDS.get(record.backend)
             if backend_impl is None:
                 raise ValueError(f"不支持的 Agent 后端：{record.backend}")
+            # 让模型在无头会话里知道自己属于哪个 ac 会话/目标；hook 也会注入同一组身份。
+            identity = (
+                f"[ac-identity] ac_session={conversation_id} "
+                f"goal={record.goal_id or '-'}\n"
+            )
+            prompt = identity + prompt
             backend_session_id = record.backend_session_id
             backend_runner = backend_impl(record.server_url, timeout=timeout)
             run_kwargs = {
@@ -177,9 +191,13 @@ def run_agent(
             error = AgentError(conversation_id, exc)
             if watchdog is not None:
                 error.interrupted = bool(watchdog.handled)
+            current = store.get(conversation_id)
+            failed_status = (
+                "handoff" if current is not None and current.status == "handoff" else "failed"
+            )
             store.update(
                 conversation_id,
-                status="failed",
+                status=failed_status,
                 last_error=str(exc),
                 backend_session_id=getattr(exc, "backend_session_id", None),
             )
@@ -189,10 +207,13 @@ def run_agent(
                 watchdog.stop()
             if active_id:
                 control.clear_active(conversation_id, active_id)
+        # handoff 是粘滞状态：在途回合结束时不能把它覆盖回 ready，否则旧会话会被再次投递。
+        current = store.get(conversation_id)
+        final_status = "handoff" if current is not None and current.status == "handoff" else "ready"
         store.update(
             conversation_id,
             backend_session_id=result.backend_session_id,
-            status="ready",
+            status=final_status,
             last_error="",
         )
 
@@ -216,6 +237,8 @@ def prepare_session(
     model: str | None = None,
     cwd: str | None = None,
     server_url: str | None = None,
+    goal_id: str | None = None,
+    root_session_id: str | None = None,
     store: SessionStore | None = None,
 ) -> SessionRecord:
     """创建或校验会话记录，不执行任何回合。
@@ -239,6 +262,8 @@ def prepare_session(
             cwd=cwd,
             server_url=server_url,
             record=record,
+            goal_id=goal_id,
+            root_session_id=root_session_id,
         )
         if created:
             record = store.update(conversation_id, status="ready", last_error="")
@@ -254,6 +279,8 @@ def _ensure_record(
     cwd: str | None,
     server_url: str | None,
     record: SessionRecord | None,
+    goal_id: str | None = None,
+    root_session_id: str | None = None,
 ) -> SessionRecord:
     """在已持有会话锁的前提下，创建记录或校验既有绑定。"""
 
@@ -271,8 +298,12 @@ def _ensure_record(
             cwd=cwd_name,
             model=model_name,
             server_url=server,
+            goal_id=goal_id,
+            root_session_id=root_session_id,
         )
 
+    if goal_id and record.goal_id != goal_id:
+        record = store.update(conversation_id, goal_id=goal_id)
     if backend and backend != record.backend:
         raise ValueError(
             f"会话已绑定 backend={record.backend}，不能改为 {backend}；请创建新会话"

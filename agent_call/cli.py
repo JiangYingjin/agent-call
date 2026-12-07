@@ -66,6 +66,8 @@ CONTROL_COMMANDS = (
     "steer",
     "continue",
     "next",
+    "session",
+    "busy",
 )
 DEFAULT_BACKEND = "opencode"
 
@@ -347,6 +349,10 @@ def _run_control_command(command: str, rest: list[str]) -> int:
         return _cmd_handoff(args)
     if command in ("continue", "next"):
         return _cmd_continue(args)
+    if command == "session":
+        return _cmd_session(args)
+    if command == "busy":
+        return _cmd_busy(args)
     raise ValueError(f"未知子命令：{command}")
 
 
@@ -360,6 +366,7 @@ def _control_parser(command: str) -> argparse.ArgumentParser:
         parser.add_argument("-m", "--model")
         parser.add_argument("--cwd")
         parser.add_argument("--server")
+        parser.add_argument("--goal", help="目标模式的不透明 goal_id；随会话链复制")
         parser.add_argument("--turn-timeout", type=float, default=0)
         parser.add_argument(
             "--idle-timeout",
@@ -408,6 +415,7 @@ def _control_parser(command: str) -> argparse.ArgumentParser:
             default=3600,
             help="自动启动驱动时的空闲退出秒数；0 表示常驻",
         )
+        parser.add_argument("--goal", help="绑定/切换该会话的 goal_id")
         parser.add_argument("--json", action="store_true")
         return parser
     if command == "inbox":
@@ -475,6 +483,7 @@ def _control_parser(command: str) -> argparse.ArgumentParser:
         parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
         parser.add_argument("--intent", help="INTENT 绝对路径")
         parser.add_argument("--handoff-doc", help="HANDOFF 绝对路径")
+        parser.add_argument("--goal", help="目标模式 goal_id；交接时复制到新会话")
         parser.add_argument("--json", action="store_true")
         return parser
     if command in ("continue", "next"):
@@ -492,6 +501,7 @@ def _control_parser(command: str) -> argparse.ArgumentParser:
         )
         parser.add_argument("--intent", help="切换新会话时要求读取的 INTENT 绝对路径")
         parser.add_argument("--handoff-doc", help="切换新会话时要求读取的 HANDOFF 绝对路径")
+        parser.add_argument("--goal", help="目标模式 goal_id；随会话链复制")
         parser.add_argument("--price-mode", default=None)
         parser.add_argument(
             "--timeout",
@@ -499,6 +509,25 @@ def _control_parser(command: str) -> argparse.ArgumentParser:
             default=DEFAULT_TIMEOUT,
             help="zusage/zhandoff 观测超时秒数",
         )
+        parser.add_argument("--json", action="store_true")
+        return parser
+    if command == "session":
+        parser = argparse.ArgumentParser(prog="ac session")
+        sub = parser.add_subparsers(dest="session_command", required=True)
+        show = sub.add_parser("show")
+        show.add_argument("-s", "--session", dest="session_id", required=True)
+        show.add_argument("--json", action="store_true")
+        find = sub.add_parser("find")
+        find.add_argument("--backend-session", required=True)
+        find.add_argument("--json", action="store_true")
+        cur = sub.add_parser("current")
+        cur.add_argument("--cwd")
+        cur.add_argument("--goal")
+        cur.add_argument("--json", action="store_true")
+        return parser
+    if command == "busy":
+        parser = argparse.ArgumentParser(prog="ac busy")
+        parser.add_argument("-s", "--session", dest="session_id", required=True)
         parser.add_argument("--json", action="store_true")
         return parser
     raise ValueError(f"未知子命令：{command}")
@@ -515,6 +544,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         model=args.model,
         cwd=cwd,
         server_url=args.server,
+        goal_id=getattr(args, "goal", None),
     )
     if driver_alive(session_id):
         raise DriverAlreadyRunning(f"会话已有常驻驱动：{session_id}")
@@ -609,6 +639,8 @@ def _cmd_send(args: argparse.Namespace) -> int:
         target = HandoffLog().latest_target(session_id)
         hint = f"；请改用 ac send -s {target}" if target else ""
         raise ValueError(f"会话 {session_id} 已交接{hint}")
+    if getattr(args, "goal", None) and record.goal_id != args.goal:
+        record = SessionStore().update(session_id, goal_id=args.goal)
 
     inbox = SessionInbox()
     message = inbox.enqueue(session_id, text)
@@ -936,6 +968,78 @@ def _wait_message(
         time.sleep(0.3)
 
 
+def _record_dict(record) -> dict:
+    return {
+        "session_id": record.conversation_id,
+        "backend_session_id": record.backend_session_id,
+        "backend": record.backend,
+        "model": record.model,
+        "cwd": record.cwd,
+        "status": record.status,
+        "goal_id": record.goal_id,
+        "root_session_id": record.root_session_id,
+        "updated_at": record.updated_at,
+    }
+
+
+def _cmd_session(args: argparse.Namespace) -> int:
+    store = SessionStore()
+    records = []
+    if args.session_command == "show":
+        record = store.get(args.session_id)
+        if record is None:
+            raise ValueError(f"会话不存在：{args.session_id}")
+        records = [record]
+    elif args.session_command == "find":
+        records = [
+            record
+            for record in store.find_by_backend_session(args.backend_session)
+            if record.status != "handoff"
+        ]
+        if not records:
+            records = store.find_by_backend_session(args.backend_session)
+    else:  # current
+        if getattr(args, "goal", None):
+            record = store.latest_in_goal(args.goal)
+            records = [record] if record else []
+        elif getattr(args, "cwd", None):
+            record = store.current_for_cwd(args.cwd)
+            records = [record] if record else []
+        else:
+            raise ValueError("ac session current 需要 --goal 或 --cwd")
+    if args.json:
+        payload = [_record_dict(record) for record in records]
+        print(json.dumps(payload[0] if args.session_command != "find" and payload else payload,
+                         ensure_ascii=False))
+        return 0 if records else 1
+    if not records:
+        print("(no session)")
+        return 1
+    for record in records:
+        print(
+            f"{record.conversation_id}\t{record.backend}\t{record.status}\t"
+            f"goal={record.goal_id or '-'}\troot={record.root_session_id or '-'}\t"
+            f"backend_session={record.backend_session_id or '-'}"
+        )
+    return 0
+
+
+def _cmd_busy(args: argparse.Namespace) -> int:
+    """一次进程内查询 pending/running，供 Tower 替代两次 ac inbox 子进程。"""
+    session_id = _resolve_session_id(args.session_id)
+    inbox = SessionInbox()
+    pending = inbox.pending_count(session_id)
+    running = len(inbox.list(session_id, limit=50, statuses=("running",)))
+    payload = {
+        "session_id": session_id,
+        "busy": bool(pending or running),
+        "pending": pending,
+        "running": running,
+    }
+    print(json.dumps(payload, ensure_ascii=False) if args.json else str(payload["busy"]).lower())
+    return 0
+
+
 def _cmd_inbox(args: argparse.Namespace) -> int:
     session_id = _resolve_session_id(args.session_id)
     inbox = SessionInbox()
@@ -1025,6 +1129,7 @@ def _cmd_continue(args: argparse.Namespace) -> int:
         handoff_tokens=args.handoff_tokens,
         intent_path=args.intent,
         handoff_doc=args.handoff_doc,
+        goal_id=getattr(args, "goal", None),
         timeout=args.timeout,
         price_mode=args.price_mode,
     )
@@ -1137,6 +1242,7 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
         inbox=inbox,
         intent_path=args.intent,
         handoff_doc=args.handoff_doc,
+        goal_id=getattr(args, "goal", None),
         last_result=last_result,
     )
     if args.json:

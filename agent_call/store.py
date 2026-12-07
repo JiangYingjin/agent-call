@@ -29,6 +29,10 @@ class SessionRecord:
     last_error: str | None
     created_at: str
     updated_at: str
+    # 目标模式的不透明绑定：ac 只负责随 handoff 复制与查询，不解释 goal 语义。
+    goal_id: str | None = None
+    # 一条交接链的根会话；handoff 生成 <root>-N，避免出现 <base>-2-2。
+    root_session_id: str | None = None
 
 
 def default_state_db() -> Path:
@@ -70,9 +74,28 @@ class SessionStore:
                         status TEXT NOT NULL,
                         last_error TEXT,
                         created_at TEXT NOT NULL,
-                        updated_at TEXT NOT NULL
+                        updated_at TEXT NOT NULL,
+                        goal_id TEXT,
+                        root_session_id TEXT
                     )
                     """
+                )
+                columns = {
+                    row[1]
+                    for row in connection.execute("PRAGMA table_info(sessions)")
+                }
+                if "goal_id" not in columns:
+                    connection.execute("ALTER TABLE sessions ADD COLUMN goal_id TEXT")
+                if "root_session_id" not in columns:
+                    connection.execute(
+                        "ALTER TABLE sessions ADD COLUMN root_session_id TEXT"
+                    )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS sessions_backend_idx "
+                    "ON sessions(backend_session_id)"
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS sessions_goal_idx ON sessions(goal_id)"
                 )
 
     def get(self, conversation_id: str) -> SessionRecord | None:
@@ -91,6 +114,8 @@ class SessionStore:
         cwd: str,
         model: str,
         server_url: str,
+        goal_id: str | None = None,
+        root_session_id: str | None = None,
     ) -> SessionRecord:
         now = _now()
         with closing(self._connect()) as connection:
@@ -99,10 +124,13 @@ class SessionStore:
                     """
                     INSERT INTO sessions
                         (conversation_id, backend, cwd, model, server_url, status,
-                         created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, 'starting', ?, ?)
+                         created_at, updated_at, goal_id, root_session_id)
+                    VALUES (?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?)
                     """,
-                    (conversation_id, backend, cwd, model, server_url, now, now),
+                    (
+                        conversation_id, backend, cwd, model, server_url, now, now,
+                        goal_id, root_session_id or conversation_id,
+                    ),
                 )
         record = self.get(conversation_id)
         assert record is not None
@@ -115,6 +143,7 @@ class SessionStore:
         backend_session_id: str | None = None,
         status: str | None = None,
         last_error: str | None = None,
+        goal_id: str | None = None,
     ) -> SessionRecord:
         changes: dict[str, str | None] = {"updated_at": _now()}
         if backend_session_id is not None:
@@ -123,6 +152,8 @@ class SessionStore:
             changes["status"] = status
         if last_error is not None:
             changes["last_error"] = last_error[:2000]
+        if goal_id is not None:
+            changes["goal_id"] = goal_id
         assignments = ", ".join(f"{key} = ?" for key in changes)
         values = [*changes.values(), conversation_id]
         with closing(self._connect()) as connection:
@@ -136,6 +167,39 @@ class SessionStore:
         record = self.get(conversation_id)
         assert record is not None
         return record
+
+    def find_by_backend_session(self, backend_session_id: str) -> list[SessionRecord]:
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                "SELECT * FROM sessions WHERE backend_session_id = ? "
+                "ORDER BY updated_at DESC LIMIT 5",
+                (backend_session_id,),
+            ).fetchall()
+        return [self._record(row) for row in rows]
+
+    def find_by_goal(self, goal_id: str) -> list[SessionRecord]:
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                "SELECT * FROM sessions WHERE goal_id = ? "
+                "ORDER BY updated_at DESC LIMIT 20",
+                (goal_id,),
+            ).fetchall()
+        return [self._record(row) for row in rows]
+
+    def current_for_cwd(self, cwd: str) -> SessionRecord | None:
+        """单机编排的兜底：同 cwd 最近活动且未交接的会话。"""
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT * FROM sessions "
+                "WHERE cwd = ? AND status <> 'handoff' "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (cwd,),
+            ).fetchone()
+        return self._record(row) if row else None
+
+    def latest_in_goal(self, goal_id: str) -> SessionRecord | None:
+        records = [r for r in self.find_by_goal(goal_id) if r.status != "handoff"]
+        return records[0] if records else None
 
     @contextmanager
     def lock(self, conversation_id: str) -> Iterator[None]:

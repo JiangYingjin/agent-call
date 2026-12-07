@@ -112,6 +112,8 @@ class HandoffOutcome:
     moved_messages: int
     prompt_message_id: str
     decision: HandoffDecision
+    goal_id: str | None = None
+    root_session_id: str | None = None
 
 
 def resolve_remaining_turns(
@@ -322,6 +324,7 @@ def build_handoff_prompt(
     last_result: str = "",
     intent_path: str | None = None,
     handoff_doc: str | None = None,
+    goal_id: str | None = None,
 ) -> str:
     """生成新会话的第一条消息：要求先读交接文件并复述状态。"""
 
@@ -330,6 +333,13 @@ def build_handoff_prompt(
         "",
         f"触发原因：{decision.reason}",
     ]
+    if goal_id:
+        lines.extend(
+            [
+                f"[goal] {goal_id}",
+                "目标模式：继续推进该目标；不要自行宣布目标完成，完成由控制面 verifier 判定。",
+            ]
+        )
     if decision.context is not None:
         detail = f"上一会话上下文 C={decision.context} tokens"
         if decision.remaining_turns is not None:
@@ -384,6 +394,7 @@ def build_continue_prompt(
     handoff_tokens: int | None = None,
     intent_path: str | None = None,
     handoff_doc: str | None = None,
+    goal_id: str | None = None,
 ) -> str:
     """``ac continue`` 切换新会话时的首条 prompt（不含轮次/计数）。"""
 
@@ -391,6 +402,14 @@ def build_continue_prompt(
         f"[ac continue] 会话 {old_session_id} 的上下文已切换到本会话 {new_session_id}。",
         "",
     ]
+    if goal_id:
+        lines.extend(
+            [
+                f"[goal] {goal_id}",
+                "目标模式：继续推进该目标；不要自行宣布目标完成，完成由控制面 verifier 判定。",
+                "",
+            ]
+        )
     if context is not None:
         detail = f"上一会话上下文 C={context}"
         if hard_guard is not None:
@@ -445,6 +464,7 @@ def perform_handoff(
     prompt: str | None = None,
     intent_path: str | None = None,
     handoff_doc: str | None = None,
+    goal_id: str | None = None,
     turn: int = 0,
     last_result: str = "",
 ) -> HandoffOutcome:
@@ -456,13 +476,17 @@ def perform_handoff(
     """
 
     pending = inbox.pending_count(record.conversation_id)
-    new_session_id = next_session_id(record.conversation_id, store)
+    goal_id = goal_id or record.goal_id
+    root_session_id = record.root_session_id or record.conversation_id
+    new_session_id = next_session_id(root_session_id, store)
     prepare_session(
         new_session_id,
         backend=record.backend,
         model=record.model,
         cwd=record.cwd,
         server_url=record.server_url,
+        goal_id=goal_id,
+        root_session_id=root_session_id,
         store=store,
     )
     text = prompt or build_handoff_prompt(
@@ -474,6 +498,7 @@ def perform_handoff(
         last_result=last_result,
         intent_path=intent_path,
         handoff_doc=handoff_doc,
+        goal_id=goal_id,
     )
     message = inbox.enqueue(new_session_id, text)
     moved = inbox.move_pending(record.conversation_id, new_session_id)
@@ -484,6 +509,8 @@ def perform_handoff(
         moved_messages=moved,
         prompt_message_id=message.id,
         decision=decision,
+        goal_id=goal_id,
+        root_session_id=root_session_id,
     )
     HandoffLog(inbox.db_path).record(outcome, turn=turn, pending=pending)
     return outcome
@@ -609,6 +636,8 @@ class HandoffLog:
                     remaining_turns INTEGER,
                     pending_moved INTEGER,
                     zhandoff_bin TEXT,
+                    goal_id TEXT,
+                    root_session_id TEXT,
                     created_at TEXT NOT NULL
                 )
                 """
@@ -617,10 +646,15 @@ class HandoffLog:
                 row[1]
                 for row in connection.execute("PRAGMA table_info(session_handoff)")
             }
-            if "zhandoff_bin" not in columns:  # 兼容 11:18 前创建的测试库
-                connection.execute(
-                    "ALTER TABLE session_handoff ADD COLUMN zhandoff_bin TEXT"
-                )
+            for name, ddl in (
+                ("zhandoff_bin", "TEXT"),
+                ("goal_id", "TEXT"),
+                ("root_session_id", "TEXT"),
+            ):
+                if name not in columns:
+                    connection.execute(
+                        f"ALTER TABLE session_handoff ADD COLUMN {name} {ddl}"
+                    )
             connection.execute(
                 """
                 CREATE INDEX IF NOT EXISTS session_handoff_old_idx
@@ -648,8 +682,8 @@ class HandoffLog:
                 INSERT INTO session_handoff
                     (id, old_session_id, new_session_id, reason, turn, context,
                      threshold, remaining_turns, pending_moved, zhandoff_bin,
-                     created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     goal_id, root_session_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     f"hof_{uuid.uuid4().hex[:24]}",
@@ -662,6 +696,8 @@ class HandoffLog:
                     decision.remaining_turns,
                     outcome.moved_messages or pending,
                     observation_note(decision),
+                    outcome.goal_id,
+                    outcome.root_session_id,
                     time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 ),
             )

@@ -46,6 +46,8 @@ class ContinueOutcome:
     new_session_id: str | None = None
     zhandoff_bin: str | None = None
     zhandoff_overridden: bool = False
+    goal_id: str | None = None
+    root_session_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -61,6 +63,8 @@ class ContinueOutcome:
             "new_session_id": self.new_session_id,
             "zhandoff_bin": self.zhandoff_bin,
             "zhandoff_overridden": self.zhandoff_overridden,
+            "goal_id": self.goal_id,
+            "root_session_id": self.root_session_id,
         }
 
 
@@ -82,6 +86,7 @@ def continue_session(
     handoff_tokens: int = DEFAULT_HANDOFF_TOKENS,
     intent_path: str | None = None,
     handoff_doc: str | None = None,
+    goal_id: str | None = None,
     timeout: float = DEFAULT_TIMEOUT,
     price_mode: str | None = None,
     spawn: Spawn | None = None,
@@ -89,6 +94,7 @@ def continue_session(
     """为下一次执行铺路：同会话、新会话或降级同会话。
 
     ``spawn`` 默认是 :func:`agent_call.jobs.create_job`；测试可注入假实现。
+    ``goal_id`` 是不透明标签，只随会话链复制，不参与 ac 的调度判断。
     """
 
     instruction = instruction.strip()
@@ -96,6 +102,11 @@ def continue_session(
         raise ValueError("下一步指令不能为空")
     spawn = spawn or (lambda spec, prompt: create_job(spec, prompt))
     requested = record.conversation_id
+    goal_id = goal_id or record.goal_id
+    root_session_id = record.root_session_id or requested
+
+    if goal_id and record.goal_id != goal_id:
+        record = store.update(requested, goal_id=goal_id)
 
     if record.status == HANDOFF_STATUS:
         target = HandoffLog(store.db_path).latest_target(requested)
@@ -146,13 +157,15 @@ def continue_session(
             )
 
     if action == HANDOFF:
-        new_session_id = next_session_id(requested, store)
+        new_session_id = next_session_id(root_session_id, store)
         prepare_session(
             new_session_id,
             backend=record.backend,
             model=record.model,
             cwd=record.cwd,
             server_url=record.server_url,
+            goal_id=goal_id,
+            root_session_id=root_session_id,
             store=store,
         )
         prompt = build_continue_prompt(
@@ -164,6 +177,7 @@ def continue_session(
             handoff_tokens=handoff_tokens,
             intent_path=intent_path,
             handoff_doc=handoff_doc,
+            goal_id=goal_id,
         )
         job = spawn(_spec(record, new_session_id), prompt)
         store.update(requested, status=HANDOFF_STATUS)
@@ -184,6 +198,8 @@ def continue_session(
                 moved_messages=0,
                 prompt_message_id="",
                 decision=decision,
+                goal_id=goal_id,
+                root_session_id=root_session_id,
             )
         )
         return ContinueOutcome(
@@ -199,6 +215,8 @@ def continue_session(
             new_session_id=new_session_id,
             zhandoff_bin=source_bin,
             zhandoff_overridden=source_overridden,
+            goal_id=goal_id,
+            root_session_id=root_session_id,
         )
 
     job = spawn(_spec(record, requested), instruction)
@@ -214,4 +232,6 @@ def continue_session(
         handoff_tokens=handoff_tokens,
         zhandoff_bin=source_bin,
         zhandoff_overridden=source_overridden,
+        goal_id=goal_id,
+        root_session_id=root_session_id,
     )
