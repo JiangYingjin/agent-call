@@ -1,6 +1,7 @@
 # agent-call / `ac`
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![CI](https://github.com/JiangYingjin/agent-call/actions/workflows/ci.yml/badge.svg)](https://github.com/JiangYingjin/agent-call/actions/workflows/ci.yml)
 
 `ac` 是一个最小的有状态 Agent 调用原语：它把稳定的外层会话 ID 映射到 Kilo、OpenCode、Codex app-server 或 ZCode core 的具体会话，并让同一会话可以跨进程连续执行。
 
