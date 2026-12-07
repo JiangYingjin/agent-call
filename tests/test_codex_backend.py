@@ -1,6 +1,8 @@
 import json
+import socket
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from agent_call.codex_backend import CodexBackend
@@ -73,23 +75,37 @@ class CodexBackendTests(unittest.TestCase):
             ]
         )
 
-        with patch("agent_call.codex_backend.websocket.create_connection", return_value=fake):
-            result = CodexBackend("unix://", timeout=2).run(
-                "say OK",
-                backend_session_id=None,
-                cwd=str(Path.home() / "work"),
-                model="default",
-            )
+        # 后端在 WebSocket 握手前会先连真实的 Unix socket，因此这里临时监听一个，
+        # 避免测试依赖本机是否装了 Codex app-server。
+        with TemporaryDirectory() as tmp:
+            sock_path = Path(tmp) / "app-server.sock"
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(sock_path))
+            listener.listen(1)
+            try:
+                with patch(
+                    "agent_call.codex_backend.websocket.create_connection",
+                    return_value=fake,
+                ):
+                    result = CodexBackend(f"unix://{sock_path}", timeout=2).run(
+                        "say OK",
+                        backend_session_id=None,
+                        cwd=tmp,
+                        model="default",
+                    )
+            finally:
+                listener.close()
 
-        self.assertEqual(result.text, "Codex OK")
-        self.assertEqual(result.backend_session_id, "thr-1")
-        self.assertTrue(fake.closed)
-        self.assertEqual(
-            [message.get("method") for message in fake.sent],
-            ["initialize", "initialized", "thread/start", "turn/start"],
-        )
-        thread_start = fake.sent[2]
-        self.assertEqual(thread_start["params"]["cwd"], str(Path.home() / "work"))
+            self.assertEqual(result.text, "Codex OK")
+            self.assertEqual(result.backend_session_id, "thr-1")
+            self.assertTrue(fake.closed)
+            self.assertEqual(
+                [message.get("method") for message in fake.sent],
+                ["initialize", "initialized", "thread/start", "turn/start"],
+            )
+            thread_start = fake.sent[2]
+            self.assertEqual(thread_start["params"]["cwd"], tmp)
+
         self.assertEqual(thread_start["params"]["sessionStartSource"], "startup")
         self.assertNotIn("ephemeral", thread_start["params"])
 
