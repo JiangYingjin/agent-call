@@ -94,3 +94,34 @@ class DetachTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UnknownSubcommandGuardTests(unittest.TestCase):
+    def test_bare_word_is_rejected(self):
+        from agent_call.cli import _is_unknown_subcommand
+
+        self.assertTrue(_is_unknown_subcommand(["list"]))
+        self.assertTrue(_is_unknown_subcommand(["ls", "--json"]))
+        self.assertTrue(_is_unknown_subcommand(["ps"]))
+
+    def test_real_prompt_is_not_blocked(self):
+        from agent_call.cli import _is_unknown_subcommand
+
+        # 多词 prompt、中文、带引号内容都放行
+        self.assertFalse(_is_unknown_subcommand(["check", "this", "repo"]))
+        self.assertFalse(_is_unknown_subcommand(["继续"]))
+        # 单词类 prompt 会被拦（这是有意的：用 `ac -- fix` 显式转义）
+        self.assertTrue(_is_unknown_subcommand(["fix"]))
+        self.assertFalse(_is_unknown_subcommand(["-b", "zcode", "hello"]))
+
+    def test_known_commands_not_flagged(self):
+        from agent_call.cli import _is_unknown_subcommand
+
+        for cmd in ("jobs", "status", "log", "wait", "stop", "serve", "continue"):
+            self.assertFalse(_is_unknown_subcommand([cmd]), cmd)
+
+    def test_main_returns_2_for_bare_word(self):
+        from agent_call.cli import main
+
+        self.assertEqual(main(["list"]), 2)
+        self.assertEqual(main(["ls", "--json"]), 2)

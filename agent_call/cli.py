@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from dataclasses import replace
@@ -52,6 +53,21 @@ from .jobs import (
 )
 from .runtime import AgentResult, _resolve_session_id, prepare_session
 from .store import SessionStore
+
+# 与真实子命令形近、最容易误当 prompt 的单词；仅用于提示。
+_SUGGESTED_COMMANDS = {
+    "list": "jobs",
+    "ls": "jobs",
+    "ps": "jobs",
+    "alive": "jobs",
+    "state": "status",
+    "tail": "log",
+    "kill": "stop",
+}
+
+# 裸单词（纯小写字母/连字符）且不是已知子命令时，判定为「疑似打错的子命令」。
+_BARE_WORD_RE = re.compile(r"^[a-z][a-z-]{1,20}$")
+
 
 JOB_COMMANDS = ("jobs", "status", "log", "wait", "stop", "bg")
 CONTROL_COMMANDS = (
@@ -127,6 +143,23 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _is_unknown_subcommand(args_list: list[str]) -> bool:
+    """裸单词 + 无有效 prompt 内容时，视为疑似打错的子命令。
+
+    只拦「第一个词是纯小写单词」且「后面没有非选项参数」的情形：
+    `ac list`、`ac ls --json` 会被拦；`ac check this repo` 仍按 prompt 正常执行。
+    """
+    first = args_list[0]
+    if first in JOB_COMMANDS or first in CONTROL_COMMANDS:
+        return False
+    if not _BARE_WORD_RE.match(first):
+        return False
+    for arg in args_list[1:]:
+        if not arg.startswith("-"):
+            return False
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         return _main(argv)
@@ -155,6 +188,25 @@ def _main(argv: list[str] | None = None) -> int:
         except (FileNotFoundError, ValueError, TimeoutError, DriverAlreadyRunning) as exc:
             print(f"ac: {exc}", file=sys.stderr)
             return 1
+    elif args_list and _is_unknown_subcommand(args_list):
+        # 典型翻车：`ac list` / `ac ls` 会把单词当成 prompt 真去调 agent，
+        # 表现为「卡住」并消耗额度。这里拦住裸单词并提示用 `--` 显式转义。
+        print(
+            f"ac: 未识别的子命令 {args_list[0]!r}（已拦住，不会当成 prompt 发送）",
+            file=sys.stderr,
+        )
+        hint = _SUGGESTED_COMMANDS.get(args_list[0])
+        if hint:
+            print(f"ac: 你想找的是不是 `ac {hint}`？", file=sys.stderr)
+        print(
+            "ac: 可用子命令：" + "、".join((*JOB_COMMANDS, *CONTROL_COMMANDS)),
+            file=sys.stderr,
+        )
+        print(
+            f"ac: 若确实要把 {args_list[0]!r} 当 prompt，请写 `ac -- {args_list[0]}`",
+            file=sys.stderr,
+        )
+        return 2
     return _run_agent_command(args_list)
 
 
