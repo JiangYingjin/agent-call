@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -79,6 +80,17 @@ def _spec(record: SessionRecord, session_id: str) -> JobSpec:
     )
 
 
+def _run_continue_gate(command: str) -> None:
+    """执行续跑闸门命令；非零退出即拒绝继续（0 与 2 放行，2 表示读不到状态 fail-open）。"""
+    proc = subprocess.run(
+        command, shell=True, capture_output=True, text=True, timeout=15,
+    )
+    if proc.returncode in (0, 2):
+        return
+    detail = (proc.stderr or proc.stdout or "").strip() or f"exit={proc.returncode}"
+    raise ValueError(f"自动续跑已被暂停：{detail}")
+
+
 def continue_session(
     record: SessionRecord,
     instruction: str,
@@ -91,16 +103,20 @@ def continue_session(
     timeout: float = DEFAULT_TIMEOUT,
     price_mode: str | None = None,
     spawn: Spawn | None = None,
+    continue_gate: str | None = None,
 ) -> ContinueOutcome:
     """为下一次执行铺路：同会话、新会话或降级同会话。
 
     ``spawn`` 默认是 :func:`agent_call.jobs.create_job`；测试可注入假实现。
     ``goal_id`` 是不透明标签，只随会话链复制，不参与 ac 的调度判断。
+    ``continue_gate`` 是可选的续跑闸门命令（见 :func:`_run_continue_gate`）。
     """
 
     instruction = instruction.strip()
     if not instruction:
         raise ValueError("下一步指令不能为空")
+    if continue_gate:
+        _run_continue_gate(continue_gate)
     spawn = spawn or (lambda spec, prompt: create_job(spec, prompt))
     requested = record.conversation_id
     goal_id = goal_id or record.goal_id

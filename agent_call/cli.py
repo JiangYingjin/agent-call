@@ -1202,6 +1202,7 @@ def _cmd_continue(args: argparse.Namespace) -> int:
         goal_id=getattr(args, "goal", None),
         timeout=args.timeout,
         price_mode=args.price_mode,
+        continue_gate=load_config().continue_gate,
     )
     if args.json:
         print(json.dumps(outcome.to_dict(), ensure_ascii=False, indent=2))

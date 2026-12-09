@@ -215,3 +215,49 @@ class ContinueCliTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class ContinueGateTests(unittest.TestCase):
+    """continue_gate：自动续跑闸门。只拦 ac continue，不影响 ac bg/一次性任务。"""
+
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.store = SessionStore(self.dir / "state.db")
+        prepare_session("g1", backend="zcode", model="main", cwd=self.dir, store=self.store)
+        self.store.update("g1", backend_session_id="sess_g")
+        self.spawn = RecordingSpawn()
+
+    def _continue(self, gate):
+        return continue_session(
+            self.store.get("g1"),
+            "继续",
+            store=self.store,
+            spawn=self.spawn,
+            continue_gate=gate,
+        )
+
+    def test_gate_nonzero_blocks_continue(self):
+        with self.assertRaises(ValueError) as ctx:
+            self._continue("exit 1")
+        self.assertIn("自动续跑已被暂停", str(ctx.exception))
+        self.assertEqual(self.spawn.calls, [], "被闸门拦截时不应启动任何 job")
+
+    def test_gate_zero_allows_continue(self):
+        outcome = self._continue("exit 0")
+        self.assertEqual(len(self.spawn.calls), 1)
+        self.assertEqual(outcome.session_id, "g1")
+
+    def test_gate_exit_2_is_fail_open(self):
+        # 2 = 读不到控制面状态，必须放行，否则控制面故障会永久卡住续跑
+        outcome = self._continue("exit 2")
+        self.assertEqual(len(self.spawn.calls), 1)
+
+    def test_gate_stderr_surfaces_in_error(self):
+        with self.assertRaises(ValueError) as ctx:
+            self._continue("echo '睡前暂停' >&2; exit 1")
+        self.assertIn("睡前暂停", str(ctx.exception))
+
+    def test_no_gate_keeps_legacy_behavior(self):
+        outcome = self._continue(None)
+        self.assertEqual(len(self.spawn.calls), 1)

@@ -23,6 +23,9 @@ class Config:
     detach_default: bool = False
     # 每个后端一个服务地址；命令行 --server 与环境变量优先于这里。
     servers: dict[str, str] = field(default_factory=dict)
+    # 自动续跑闸门命令：`ac continue` 前执行，非零退出即拒绝续跑（0/2 放行）。
+    # 用于把「暂停控制面」这类外部状态接入续跑链路；不配置则行为不变。
+    continue_gate: str | None = None
 
 
 def config_path() -> Path:
@@ -59,10 +62,12 @@ def load_config(path: str | Path | None = None) -> Config:
                 continue
             if isinstance(url, str) and url.strip():
                 servers[name] = url.strip()
+    gate = data.get("continue_gate")
     return Config(
         backend=str(backend) if isinstance(backend, str) and backend.strip() else None,
         model=str(model) if isinstance(model, str) and model.strip() else None,
         cwd=str(cwd) if isinstance(cwd, str) and cwd.strip() else None,
         detach_default=bool(data.get("detach_default", False)),
         servers=servers,
+        continue_gate=str(gate).strip() if isinstance(gate, str) and gate.strip() else None,
     )
