@@ -27,7 +27,7 @@ agent-call [OPTIONS] [PROMPT]
 | `-v, --verbose` | 关闭 | 将公开 reasoning、工具调用和生命周期事件写入 stderr |
 | `--json` | 关闭 | 输出一个 JSON 对象 |
 
-内置默认组合为 `backend=opencode`、`model=gateway/kilo`——后者是作者网关的模型别名，接入自己的网关时请用 `AC_MODEL` 或 `--model` 指定实际模型名。`kilo` 以外的模型不会因为默认后端切换而自动成为默认模型。
+内置默认组合为 `backend=zcode`；ZCode 实际使用 `AC_ZCODE_MODEL=main`。`model=gateway/kilo` 仍是 OpenCode/Kilo 的通用默认值，接入自己的网关时请用 `AC_MODEL` 或 `--model` 指定实际模型名。
 
 Codex 后端使用 `model=default` 作为内部占位值，表示不在 `thread/start` 和 `turn/start` 中覆盖模型，由 app-server 当前配置决定。传入 Codex 模型名时会原样传递；不能传 `gateway/...` 或 `kilo/...` 网关模型名。
 

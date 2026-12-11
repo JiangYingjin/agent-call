@@ -1,20 +1,20 @@
 # agent-call 后端选择、基准测试与默认配置
 
 创建日期：2026-09-15
-最后更新日期：2026-12-07
+最后更新日期：2026-12-11
 
 本文件的性能结论仍只比较 Kilo/OpenCode；Codex app-server 接入与桌面 Work 项目验收见 `CODEX.md`，不要把不同协议和模型配置的耗时混入下面的历史基准。
 
 ## 结论摘要
 
-本次将 `ac` 的默认后端切换为 `opencode`，但保留默认模型为 `gateway/kilo`。因此，当前无显式参数、无环境变量覆盖时：
+**当前（2026-12-11 起）**：默认后端为 `zcode`；ZCode 实际使用 `DEFAULT_ZCODE_MODEL=main`。`DEFAULT_MODEL=gateway/kilo` 仍是 OpenCode/Kilo 的通用默认值，不再代表默认组合。
 
 ```text
-backend = opencode
-model   = gateway/kilo
+backend = zcode
+model   = main（ZCode；AC_ZCODE_MODEL）
 ```
 
-在没有 `AC_BACKEND` / `AC_MODEL` 覆盖时，以上组合直接生效。`luna-fast` 不是默认模型；需要时使用 `ac --model luna-fast ...`，内部会规范化为 `gateway/luna-fast`（`gateway/` 前缀是作者网关的 provider 约定，接入自己的网关请在配置里指定实际模型名）。
+**历史（2026-09-15）**：曾将默认后端从 `kilo` 切换为 `opencode`，默认模型保留 `gateway/kilo`；该组合在 2026-12-09~11 因 OpenCode `Model unavailable: gateway/kilo` 连续失败，因此改为 zcode。`luna-fast` 仍不是默认模型；需要时使用 `ac --model luna-fast ...`。
 
 ## 背景
 
