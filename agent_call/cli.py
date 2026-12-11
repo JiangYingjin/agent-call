@@ -86,7 +86,7 @@ CONTROL_COMMANDS = (
     "session",
     "busy",
 )
-DEFAULT_BACKEND = "opencode"
+DEFAULT_BACKEND = "zcode"
 # 后端入口只通过命令行、环境变量或配置文件提供；不在代码里写死本机地址。
 _SERVER_ENV = {
     "kilo": "AC_KILO_SERVER",

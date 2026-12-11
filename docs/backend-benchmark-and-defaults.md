@@ -67,14 +67,15 @@ model   = gateway/kilo
 
 ### 已实施
 
-- `agent_call/runtime.py`：`DEFAULT_BACKEND` 从 `kilo` 改为 `opencode`。
+- **2026-12-11：`agent_call/cli.py` 与 `agent_call/runtime.py` 的 `DEFAULT_BACKEND` 从 `opencode` 改为 `zcode`。** 原因是当前 OpenCode 的 `gateway/kilo` 模型不可用（`ac bg` 会 15s 失败），而 ZCode 是本机主用、已验证可用的后端；历史基准结论保留在本文上半部分。
+- 早期：`agent_call/runtime.py` 的 `DEFAULT_BACKEND` 从 `kilo` 改为 `opencode`。
 - `DEFAULT_MODEL` 保持 `gateway/kilo`：默认后端切换不隐含默认模型切换。
 - README 与本目录下的命令参考同步更新，避免代码默认值与文档分叉。
 
 ### 使用规则
 
 ```bash
-# 当前默认组合：OpenCode + gateway/kilo
+# 当前默认组合：ZCode + main（OpenCode 仍可显式 -b opencode 使用）
 ac "检查当前项目"
 
 # 使用此前测试的 luna-fast
@@ -98,10 +99,10 @@ ac --backend kilo "检查当前项目"
 python3 -c 'from agent_call.runtime import DEFAULT_BACKEND, DEFAULT_MODEL; print(DEFAULT_BACKEND, DEFAULT_MODEL)'
 ```
 
-预期输出：
+预期输出（`DEFAULT_MODEL` 是 OpenCode/Kilo 的通用默认；ZCode 实际使用 `DEFAULT_ZCODE_MODEL=main`）：
 
 ```text
-opencode gateway/kilo
+zcode gateway/kilo
 ```
 
 后续若要把默认模型也改成 `gateway/luna-fast`，应单独评估：默认模型变化会影响未显式指定模型的新会话，不能仅因为 OpenCode 基准更快就隐式切换。

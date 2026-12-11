@@ -19,7 +19,7 @@ uv tool install --editable .
 
 四个后端彼此独立：**只启动你要用的那一个即可工作**，其余后端只有显式 `-b/--backend` 选择时才会连接。下面的环境变量都可以写进 shell 配置或 `~/.config/agent-call/config.json`。
 
-### OpenCode（默认后端）
+### OpenCode（可选后端）
 
 ```bash
 export AC_BACKEND=opencode
@@ -44,7 +44,7 @@ export AC_MODEL=<model>                            # Kilo 服务端提供的模�
 ac --cwd "$PWD" "只回复两个字：收到"
 ```
 
-### ZCode（本机装有 ZCode 桌面端时）
+### ZCode（默认后端；本机装有 ZCode 桌面端时）
 
 ```bash
 export AC_BACKEND=zcode
@@ -70,7 +70,10 @@ ac --cwd "$PWD" "只回复两个字：收到"
 ## 快速开始
 
 ```bash
-# 没有会话 ID 时创建新会话；-b/--backend 选择上面任一后端
+# 默认后端是 ZCode；未传 -b 时走 ZCode
+ac --cwd "$PWD" "分析当前项目结构"
+
+# 显式选择其它后端
 ac -b opencode -m <provider>/<model> --cwd "$PWD" "分析当前项目结构"
 
 # 显式继续一个 ac 外层会话
@@ -222,7 +225,7 @@ ac next ...   # 别名
 | `AC_CONFIG` | `~/.config/agent-call/config.json` | 用户配置文件路径 |
 | `AC_JOBS_DIR` | `~/.local/state/agent-call/jobs` | 后台 job 目录 |
 | `AC_SESSION_ID` | 空 | 默认使用的外层会话 ID |
-| `AC_BACKEND` | `opencode` | 默认后端 |
+| `AC_BACKEND` | `zcode` | 默认后端 |
 | `AC_CWD` | 空 | 未传 `--cwd` 时的默认工作目录（高于后端内置默认） |
 | `AC_MODEL` | `gateway/kilo`（作者环境示例） | OpenCode/Kilo 默认模型；无 provider 前缀时会规范化为 `gateway/<model>`。换环境请显式覆盖 |
 | `AC_KILO_SERVER` | `http://127.0.0.1:8038` | Kilo 服务地址 |

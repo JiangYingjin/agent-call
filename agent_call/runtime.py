@@ -18,7 +18,7 @@ from .observability import log_path_for_run_id, make_run_id
 from .store import SessionRecord, SessionStore
 from .zcode_backend import ZCodeBackend
 
-DEFAULT_BACKEND = "opencode"
+DEFAULT_BACKEND = "zcode"
 DEFAULT_MODEL = "gateway/kilo"
 DEFAULT_CODEX_MODEL = "default"
 DEFAULT_ZCODE_MODEL = "main"
