@@ -1403,6 +1403,10 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
     record = store.get(args.session_id)
     if record is None:
         raise ValueError(f"会话不存在：{args.session_id}")
+    if record.status == "handoff":
+        target = HandoffLog().latest_target(record.conversation_id)
+        hint = f"；请改用 ac handoff -s {target}" if target else ""
+        raise ValueError(f"会话 {record.conversation_id} 已交接{hint}")
     inbox = SessionInbox()
     pending = inbox.pending_count(args.session_id)
     decision = _decision_for(record, args, pending=pending)

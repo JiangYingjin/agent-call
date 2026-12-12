@@ -81,5 +81,19 @@ class SessionShowTests(unittest.TestCase):
         self.assertFalse(payload["driver_alive"])
 
 
+class HandoffGuardTests(unittest.TestCase):
+    def test_handoff_rejects_already_handed_off_session(self):
+        record = SimpleNamespace(conversation_id="s1", status="handoff")
+        store = mock.Mock()
+        store.get.return_value = record
+        with mock.patch.object(cli, "SessionStore", return_value=store), \
+             mock.patch.object(cli, "HandoffLog") as log_cls:
+            log_cls.return_value.latest_target.return_value = "s2"
+            with self.assertRaises(ValueError) as ctx:
+                cli._cmd_handoff(SimpleNamespace(session_id="s1", json=True))
+        self.assertIn("已交接", str(ctx.exception))
+        self.assertIn("s2", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
