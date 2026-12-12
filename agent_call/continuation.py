@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -80,10 +81,20 @@ def _spec(record: SessionRecord, session_id: str) -> JobSpec:
     )
 
 
-def _run_continue_gate(command: str) -> None:
-    """执行续跑闸门命令；非零退出即拒绝继续（0 与 2 放行，2 表示读不到状态 fail-open）。"""
+def _run_continue_gate(command: str, *, session_id: str | None = None,
+                       goal_id: str | None = None) -> None:
+    """执行续跑闸门命令；非零退出即拒绝继续（0 与 2 放行，2 表示读不到状态 fail-open）。
+
+    会话/目标通过环境变量传给闸门，使 `tower gate-check` 能同时识别局部暂停
+    （目标子树 paused/archived）；不设置环境变量时闸门只查全局暂停。
+    """
+    env = os.environ.copy()
+    if session_id:
+        env["AC_CONTINUE_SESSION"] = session_id
+    if goal_id:
+        env["AC_CONTINUE_GOAL"] = goal_id
     proc = subprocess.run(
-        command, shell=True, capture_output=True, text=True, timeout=15,
+        command, shell=True, capture_output=True, text=True, timeout=15, env=env,
     )
     if proc.returncode in (0, 2):
         return
@@ -115,11 +126,11 @@ def continue_session(
     instruction = instruction.strip()
     if not instruction:
         raise ValueError("下一步指令不能为空")
-    if continue_gate:
-        _run_continue_gate(continue_gate)
-    spawn = spawn or (lambda spec, prompt: create_job(spec, prompt))
     requested = record.conversation_id
     goal_id = goal_id or record.goal_id
+    if continue_gate:
+        _run_continue_gate(continue_gate, session_id=requested, goal_id=goal_id)
+    spawn = spawn or (lambda spec, prompt: create_job(spec, prompt))
     root_session_id = record.root_session_id or requested
 
     if goal_id and record.goal_id != goal_id:

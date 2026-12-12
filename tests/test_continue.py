@@ -258,6 +258,16 @@ class ContinueGateTests(unittest.TestCase):
             self._continue("echo '睡前暂停' >&2; exit 1")
         self.assertIn("睡前暂停", str(ctx.exception))
 
+    def test_gate_receives_session_and_goal_env(self):
+        """闸门命令必须拿到会话/目标，才能识别局部暂停（而不是只见全局闸门）。"""
+        self.store.update("g1", goal_id="G-1")
+        outcome = self._continue(
+            'test -n "$AC_CONTINUE_SESSION" && test "$AC_CONTINUE_GOAL" = "G-1"'
+        )
+        self.assertEqual(len(self.spawn.calls), 1, "env 齐全时闸门应放行")
+        with self.assertRaises(ValueError):
+            self._continue('test -n "$AC_CONTINUE_SESSION" && exit 1')
+
     def test_no_gate_keeps_legacy_behavior(self):
         outcome = self._continue(None)
         self.assertEqual(len(self.spawn.calls), 1)
