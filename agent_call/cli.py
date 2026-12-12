@@ -510,6 +510,17 @@ def _control_parser(command: str) -> argparse.ArgumentParser:
             help="自动启动驱动时的空闲退出秒数；0 表示常驻",
         )
         parser.add_argument("--goal", help="绑定/切换该会话的 goal_id")
+        parser.add_argument(
+            "--auto-handoff",
+            action="store_true",
+            help="自动拉起的 driver 在轮次边界按上下文成本决定继续或交接（仅 ZCode 有数据）",
+        )
+        parser.add_argument(
+            "--remaining-turns",
+            type=int,
+            default=None,
+            help="auto-handoff 的成本模型预计剩余轮次 R；省略时按队列深度估计",
+        )
         parser.add_argument("--json", action="store_true")
         return parser
     if command == "inbox":
@@ -711,7 +722,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
-def _start_driver(record: Any, idle_timeout: float) -> Job:
+def _start_driver(record: Any, idle_timeout: float, *,
+                  auto_handoff: bool = False,
+                  remaining_turns: int | None = None) -> Job:
     job = create_driver_job(
         session_id=record.conversation_id,
         backend=record.backend,
@@ -719,6 +732,8 @@ def _start_driver(record: Any, idle_timeout: float) -> Job:
         cwd=record.cwd,
         server_url=record.server_url,
         idle_timeout=idle_timeout,
+        auto_handoff=auto_handoff,
+        remaining_turns=remaining_turns,
     )
     print(f"[ac] 已自动启动 serve job: {job.job_id}", file=sys.stderr)
     return job
@@ -751,7 +766,9 @@ def _cmd_send(args: argparse.Namespace) -> int:
     inbox = SessionInbox()
     message = inbox.enqueue(session_id, text)
     job = _ensure_driver_after_enqueue(
-        record, inbox, message, no_start=args.no_start, idle_timeout=args.idle_timeout
+        record, inbox, message, no_start=args.no_start, idle_timeout=args.idle_timeout,
+        auto_handoff=bool(getattr(args, "auto_handoff", False)),
+        remaining_turns=getattr(args, "remaining_turns", None),
     )
     print(
         f"[ac] queued msg={message.id} seq={message.seq} session={session_id}",
@@ -810,13 +827,20 @@ def _ensure_driver_after_enqueue(
     *,
     no_start: bool,
     idle_timeout: float,
+    auto_handoff: bool = False,
+    remaining_turns: int | None = None,
 ) -> Job | None:
-    """入队后确保有驱动消费；返回本次自动拉起的 job（没有则为 None）。"""
+    """入队后确保有驱动消费；返回本次自动拉起的 job（没有则为 None）。
+
+    ``auto_handoff`` 只在**本次拉起驱动**时生效：常驻 driver 在轮次边界按上下文
+    成本决定继续或交接（仅 ZCode 有数据）。已有 driver 的会话不会被改配置。
+    """
 
     if no_start:
         return None
     if not driver_alive(record.conversation_id):
-        return _start_driver(record, idle_timeout)
+        return _start_driver(record, idle_timeout, auto_handoff=auto_handoff,
+                             remaining_turns=remaining_turns)
     # 驱动可能恰好在这条消息入队前后空闲退出；短暂复核一次，
     # 避免消息卡在 pending 却没有人消费。
     time.sleep(0.15)
@@ -826,7 +850,8 @@ def _ensure_driver_after_enqueue(
         and current.status == "pending"
         and not driver_alive(record.conversation_id)
     ):
-        return _start_driver(record, idle_timeout)
+        return _start_driver(record, idle_timeout, auto_handoff=auto_handoff,
+                             remaining_turns=remaining_turns)
     return None
 
 
@@ -930,7 +955,9 @@ def _cmd_steer(args: argparse.Namespace) -> int:
     if interrupted:
         state = control.request_interrupt(session_id, STEER)
     job = _ensure_driver_after_enqueue(
-        record, inbox, message, no_start=args.no_start, idle_timeout=args.idle_timeout
+        record, inbox, message, no_start=args.no_start, idle_timeout=args.idle_timeout,
+        auto_handoff=bool(getattr(args, "auto_handoff", False)),
+        remaining_turns=getattr(args, "remaining_turns", None),
     )
     print(
         f"[ac] steer queued msg={message.id} seq={message.seq} session={session_id} "
@@ -1088,6 +1115,21 @@ def _record_dict(record) -> dict:
     }
 
 
+def _driver_auto_handoff(session_id: str) -> bool | None:
+    """当前 serve 驱动是否带 auto-handoff；无驱动或读不到返回 None。"""
+    try:
+        for meta in list_jobs(limit=200):
+            if (
+                meta.get("kind") == "serve"
+                and meta.get("session_id") == session_id
+                and meta.get("status") in ("queued", "running")
+            ):
+                return bool(meta.get("auto_handoff"))
+    except Exception:  # noqa: BLE001 - 观测信息缺失不影响主流程
+        return None
+    return None
+
+
 def _cmd_session(args: argparse.Namespace) -> int:
     store = SessionStore()
     records = []
@@ -1115,6 +1157,16 @@ def _cmd_session(args: argparse.Namespace) -> int:
             raise ValueError("ac session current 需要 --goal 或 --cwd")
     if args.json:
         payload = [_record_dict(record) for record in records]
+        if args.session_command == "show" and payload:
+            # 交接链与驱动存活：Tower 等外部调度据此跟随 handoff target、
+            # 判断能否安全做空闲交接（driver 活着时交给轮次边界自己处理）。
+            target = HandoffLog().latest_target(records[0].conversation_id)
+            payload[0]["handoff_target"] = target
+            alive = driver_alive(records[0].conversation_id, db_path=store.db_path)
+            payload[0]["driver_alive"] = alive
+            payload[0]["driver_auto_handoff"] = (
+                _driver_auto_handoff(records[0].conversation_id) if alive else None
+            )
         print(json.dumps(payload[0] if args.session_command != "find" and payload else payload,
                          ensure_ascii=False))
         return 0 if records else 1
