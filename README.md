@@ -5,10 +5,12 @@
 
 `ac` 是一个最小的有状态 Agent 调用原语：它把稳定的外层会话 ID 映射到 Kilo、OpenCode、Codex app-server 或 ZCode core 的具体会话，并让同一会话可以跨进程连续执行。
 
+**主仓库：[gitea.jyj.cx/j/agent-call](https://gitea.jyj.cx/j/agent-call)** · 镜像：[github.com/JiangYingjin/agent-call](https://github.com/JiangYingjin/agent-call)
+
 ## 安装
 
 ```bash
-git clone https://github.com/JiangYingjin/agent-call.git
+git clone https://gitea.jyj.cx/j/agent-call.git
 cd agent-call
 uv tool install --editable .
 ```
