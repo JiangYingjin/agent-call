@@ -1,7 +1,7 @@
 # Codex app-server 后端与桌面 Work 项目集成
 
 创建日期：2026-09-23
-最后更新日期：2026-12-07
+最后更新日期：2026-12-16
 
 ## 目标与现状
 
@@ -133,3 +133,39 @@ ac 成功完成
 ```
 
 在该 bridge 尚未成为稳定公开接口前，真实 thread 的创建与 Work 项目归属已经自动完成，而排序偏好需要在 Desktop 侧设置一次或由当前 Desktop agent 更新。若把 bridge 独立成项目，建议单独仓库维护，不要放进任何全局缓存目录。
+
+## 子 agent（spawn_agent）与线程记录读取
+
+2026-12-16 在 Codex CLI `0.177.4` 实测：`multi_agent` 特性默认启用（feature 列表为 `deprecated true`），Codex 可在 turn 内调用 `spawn_agent` 创建子线程；子线程有独立 `thread.id`，其 `source` 为 `{"subagent":{"thread_spawn":{"parent_thread_id":...,"agent_nickname":...,"agent_path":...}}}`。
+
+### 事件隔离
+
+Codex app-server 在核心新建线程时会通知所有已连接客户端（`codex-rs/core/src/agent/control/spawn.rs` 的 `notify_thread_created`；`codex-rs/app-server/src/lib.rs` 把新线程 listener 挂到所有连接），因此 `ac` 的 WebSocket 会同时收到父线程与子线程事件。
+
+`CodexBackend` 现在：
+
+- 按 `params.threadId` 与 `turnId` 过滤：只有活动父线程/活动 turn 的 `item/agentMessage/delta`、`item/completed`、`turn/completed` 会进入父结果或结束父轮；
+- 父线程条目 `subAgentActivity` / `collabAgentToolCall` 中出现的子线程 ID 会记入 `_subagent_thread_ids`，并发出一次 `subagent_thread` 事件（`-v` 显示为 `[subagent] thread=<id> ...`）；
+- 已关联子线程的事件带 `subagent: true` 旁路转发（`-v` 显示为 `[subagent] <tool> ...` / `[subagent] step finished ...`），不拼入父文本，也不设置父轮终态；
+- 未关联线程（同连接上其它桌面线程的新建事件）直接忽略。
+
+实测（修复前/后）：`ac -b codex` 让 Codex 起子 agent 回复 `SUBAGENT_OK`、父线程回复 `PARENT_DONE`；修复前返回 `SUBAGENT_OK` 并在子线程 `turn/completed` 提前结束；修复后返回 `PARENT_DONE`，`-v` 输出 `[subagent] thread=...`。
+
+### 读取最新记录
+
+```bash
+# 父线程的子线程列表（thread/list + parentThreadId，需要 experimentalApi）
+ac thread list -s ac_codex_task --json
+ac thread list <parent-thread-id>
+
+# 子线程最新记录（thread/items/list，倒序分页）
+ac thread items <child-thread-id> --limit 20
+ac thread items <child-thread-id> --limit 1 --json
+```
+
+协议要点：
+
+- `thread/items/list` 参数 `threadId`、`limit`（1-100）、`sortDirection=desc`、可选 `turnId`/`cursor`；返回 `data` 条目含 `turnId`、`startedAtMs`/`completedAtMs`、`item`，以及 `nextCursor`/`backwardsCursor`。实测对子线程取到最新 `agentMessage`（`SUBAGENT_OK`）。
+- `thread/turns/list`（`itemsView=full`）与 `thread/read`（元数据含 `parentThreadId`）也可用；`thread/read` 的 `includeTurns=true` 已被 Codex 标为 deprecated，优先分页接口。
+- `thread/list` 默认只返回交互线程；列子线程要传 `parentThreadId`（需 initialize `capabilities.experimentalApi=true`）或显式 `sourceKinds: ["subAgent", ...]`。子线程 ID 也可从本地 `~/.codex/state_5.sqlite` 的 `threads` / `thread_spawn_edges` 或父线程 items 里的 `agentThreadId` / `receiverThreadIds` 获取。
+- `transcripts codex` 的索引已改为优先用 rollout 的 `session_meta.id` 作为会话 ID（子线程 rollout 的 `session_meta.session_id` 指向父线程），`transcripts codex view <child-id>` 可单独查看子线程。

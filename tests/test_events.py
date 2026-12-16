@@ -42,6 +42,39 @@ class EventTests(unittest.TestCase):
     def test_text_events_do_not_pollute_verbose_stderr(self):
         self.assertEqual(format_event({"type": "text", "text": "final"}), [])
 
+    def test_subagent_events_are_labelled(self):
+        self.assertEqual(
+            format_event(
+                {
+                    "type": "subagent_thread",
+                    "threadId": "thr-child",
+                    "agentPath": "/root/probe",
+                }
+            ),
+            ["[subagent] thread=thr-child agentPath=/root/probe"],
+        )
+        self.assertEqual(
+            format_event(
+                {
+                    "type": "tool_use",
+                    "tool": "commandExecution",
+                    "state": {"status": "completed"},
+                    "subagent": True,
+                }
+            ),
+            ["[subagent] commandExecution status=completed"],
+        )
+        self.assertEqual(
+            format_event(
+                {
+                    "type": "step_finish",
+                    "reason": "completed",
+                    "subagent": True,
+                }
+            ),
+            ["[subagent] step finished reason=completed"],
+        )
+
     @patch("agent_call.credentials.subprocess.run")
     def test_credential_prefers_environment(self, run):
         with patch.dict("os.environ", {"TEST_AGENT_PASSWORD": "from-env"}, clear=False):

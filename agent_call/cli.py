@@ -15,6 +15,8 @@ import time
 from dataclasses import replace
 from typing import Any
 
+from .codex_rpc import CodexRpcClient, CodexRpcError
+from .codex_threads import format_thread_item, format_thread_summary
 from .config import load_config
 from .continuation import DEFAULT_HANDOFF_TOKENS, continue_session
 from .control import INTERRUPT, STEER, SessionControl
@@ -51,7 +53,7 @@ from .jobs import (
     stop_job,
     wait_job,
 )
-from .runtime import AgentResult, _resolve_session_id, prepare_session
+from .runtime import AgentResult, _resolve_server, _resolve_session_id, prepare_session
 from .store import SessionStore
 
 # 与真实子命令形近、最容易误当 prompt 的单词；仅用于提示。
@@ -85,6 +87,7 @@ CONTROL_COMMANDS = (
     "next",
     "session",
     "busy",
+    "thread",
 )
 DEFAULT_BACKEND = "zcode"
 # 后端入口只通过命令行、环境变量或配置文件提供；不在代码里写死本机地址。
@@ -185,7 +188,13 @@ def _main(argv: list[str] | None = None) -> int:
         command, rest = args_list[0], args_list[1:]
         try:
             return _run_control_command(command, rest)
-        except (FileNotFoundError, ValueError, TimeoutError, DriverAlreadyRunning) as exc:
+        except (
+            FileNotFoundError,
+            ValueError,
+            TimeoutError,
+            DriverAlreadyRunning,
+            CodexRpcError,
+        ) as exc:
             print(f"ac: {exc}", file=sys.stderr)
             return 1
     elif args_list and _is_unknown_subcommand(args_list):
@@ -447,6 +456,8 @@ def _run_control_command(command: str, rest: list[str]) -> int:
         return _cmd_session(args)
     if command == "busy":
         return _cmd_busy(args)
+    if command == "thread":
+        return _cmd_thread(args)
     raise ValueError(f"未知子命令：{command}")
 
 
@@ -643,6 +654,29 @@ def _control_parser(command: str) -> argparse.ArgumentParser:
         parser = argparse.ArgumentParser(prog="ac busy")
         parser.add_argument("-s", "--session", dest="session_id", required=True)
         parser.add_argument("--json", action="store_true")
+        return parser
+    if command == "thread":
+        parser = argparse.ArgumentParser(
+            prog="ac thread",
+            description="读取 Codex 线程与子 agent 记录（app-server thread/items/list）",
+        )
+        sub = parser.add_subparsers(dest="thread_command", required=True)
+        list_parser = sub.add_parser("list", help="列出某线程的直接子线程（如子 agent）")
+        list_parser.add_argument("parent_thread_id", nargs="?", help="父 Codex 线程 ID")
+        list_parser.add_argument("-s", "--session", dest="session_id", help="从 ac 会话解析父线程 ID")
+        list_parser.add_argument("--limit", type=int, default=20, help="返回条数（1-100）")
+        list_parser.add_argument("--cursor", help="分页 cursor")
+        list_parser.add_argument("--server", help="Codex app-server 地址")
+        list_parser.add_argument("--json", action="store_true")
+        items_parser = sub.add_parser("items", help="读取线程最新记录（默认倒序）")
+        items_parser.add_argument("thread_id", nargs="?", help="Codex 线程 ID")
+        items_parser.add_argument("-s", "--session", dest="session_id", help="从 ac 会话解析线程 ID")
+        items_parser.add_argument("--turn", help="只读某一 turn")
+        items_parser.add_argument("--limit", type=int, default=20, help="返回条数（1-100）")
+        items_parser.add_argument("--cursor", help="分页 cursor")
+        items_parser.add_argument("--asc", action="store_true", help="按时间正序（默认倒序，最新在前）")
+        items_parser.add_argument("--server", help="Codex app-server 地址")
+        items_parser.add_argument("--json", action="store_true")
         return parser
     raise ValueError(f"未知子命令：{command}")
 
@@ -1180,6 +1214,97 @@ def _cmd_session(args: argparse.Namespace) -> int:
             f"backend_session={record.backend_session_id or '-'}"
         )
     return 0
+
+
+def _cmd_thread(args: argparse.Namespace) -> int:
+    if args.thread_command == "list":
+        return _cmd_thread_list(args)
+    if args.thread_command == "items":
+        return _cmd_thread_items(args)
+    raise ValueError(f"未知 thread 子命令：{args.thread_command}")
+
+
+def _cmd_thread_list(args: argparse.Namespace) -> int:
+    parent_thread_id = _resolve_thread_id(args.parent_thread_id, args.session_id)
+    limit = _validate_thread_limit(args.limit)
+    server = _codex_thread_server(args.server)
+    with CodexRpcClient(server) as client:
+        result = client.thread_list(
+            parent_thread_id=parent_thread_id,
+            limit=limit,
+            cursor=args.cursor,
+        )
+    if args.json:
+        print(json.dumps({"parent_thread_id": parent_thread_id, **result}, ensure_ascii=False))
+        return 0
+    threads = result.get("data") or []
+    if not threads:
+        print("(no threads)")
+    else:
+        for thread in threads:
+            print(format_thread_summary(thread))
+    if result.get("nextCursor"):
+        print(f"[ac] next_cursor={result['nextCursor']}", file=sys.stderr)
+    return 0
+
+
+def _cmd_thread_items(args: argparse.Namespace) -> int:
+    thread_id = _resolve_thread_id(args.thread_id, args.session_id)
+    limit = _validate_thread_limit(args.limit)
+    direction = "asc" if args.asc else "desc"
+    server = _codex_thread_server(args.server)
+    with CodexRpcClient(server) as client:
+        result = client.thread_items(
+            thread_id,
+            limit=limit,
+            turn_id=args.turn,
+            cursor=args.cursor,
+            sort_direction=direction,
+        )
+    if args.json:
+        print(json.dumps({"thread_id": thread_id, **result}, ensure_ascii=False))
+        return 0
+    entries = result.get("data") or []
+    if not entries:
+        print("(no items)")
+    else:
+        blocks = [format_thread_item(entry) for entry in entries]
+        print("\n".join(block for block in blocks if block))
+    if result.get("nextCursor"):
+        print(f"[ac] next_cursor={result['nextCursor']}", file=sys.stderr)
+    return 0
+
+
+def _resolve_thread_id(thread_id: str | None, session_id: str | None) -> str:
+    explicit = (thread_id or "").strip()
+    explicit_sid = (session_id or "").strip()
+    if explicit and explicit_sid:
+        raise ValueError("线程 ID 与 -s/--session 只能指定一个")
+    if explicit:
+        return explicit
+    sid = explicit_sid or os.environ.get("AC_SESSION_ID", "").strip()
+    if not sid:
+        raise ValueError("需要 Codex 线程 ID 或 -s/--session")
+    record = SessionStore().get(sid)
+    if record is None:
+        raise ValueError(f"会话不存在：{sid}")
+    if record.backend != "codex":
+        raise ValueError(f"会话 {sid} 的后端是 {record.backend}，不是 codex")
+    if not record.backend_session_id:
+        raise ValueError(f"会话 {sid} 还没有 Codex 线程 ID（尚未执行过）")
+    return record.backend_session_id
+
+
+def _validate_thread_limit(limit: int) -> int:
+    if limit < 1 or limit > 100:
+        raise ValueError("--limit 必须在 1 到 100 之间")
+    return limit
+
+
+def _codex_thread_server(cli_server: str | None) -> str:
+    config = load_config()
+    picked = _pick_server(cli_server, "codex", config)
+    return _resolve_server("codex", picked, None)
 
 
 def _cmd_busy(args: argparse.Namespace) -> int:

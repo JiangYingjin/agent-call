@@ -1,7 +1,7 @@
 # `ac` 命令参考
 
 创建日期：2026-09-14
-最后更新日期：2026-12-07
+最后更新日期：2026-12-16
 
 ## 主调用
 
@@ -209,6 +209,27 @@ ac next ...   # 别名
 - 降级：非 ZCode、无 backend session、zusage/zhandoff 失败 → 同会话继续，`action=degraded`。
 - 拒绝：会话已 `status=handoff`；或该会话有 live `serve` 驱动（避免两个消费者）。目标模式链不要用 `ac serve` 当入口。
 - 输出：`requested_session_id`、`session_id`、`backend_session_id`、`action`（`same|handoff|degraded`）、`reason`、`job_id`、`context`、`hard_guard`、`handoff_tokens`、`new_session_id`、`zhandoff_bin`、`zhandoff_overridden`。
+
+## Codex 线程与子 agent 记录（thread）
+
+```bash
+ac thread list [PARENT_THREAD_ID | -s AC_SESSION] [--limit N] [--cursor C] [--server URL] [--json]
+ac thread items [THREAD_ID | -s AC_SESSION] [--turn TURN_ID] [--limit N] [--cursor C] [--asc] [--server URL] [--json]
+```
+
+- `thread list`：列出 Codex 父线程的直接子线程（子 agent）。传 `-s <ac会话>` 时从状态库解析该会话绑定的 `backend_session_id`；也可直接传父线程 ID。内部调用 app-server `thread/list` 并带 `parentThreadId`，initialize 自动声明 `capabilities.experimentalApi=true`（该过滤需要 experimental 能力）。
+- `thread items`：读取线程最新记录。默认 `--limit 20`、倒序（最新在前）；`--asc` 改正序；`--turn` 限定某个 turn；`--cursor` 翻页。内部调用 `thread/items/list`，不读 rollout 文件。
+- `--json`：`thread list` 输出 `{"parent_thread_id": "...", "data": [...], "nextCursor": ...}`；`thread items` 输出 `{"thread_id": "...", "data": [...], "nextCursor": ..., "backwardsCursor": ...}`。
+- 人类可读输出：每条记录按 `[assistant]` / `[user]` / `[reasoning]` / `[command]` / `[subAgentActivity]` / `[collabAgentToolCall]` 等标签展示；有下一页时在 stderr 打印 `[ac] next_cursor=...`。
+- 子 agent 关联：`ac -b codex` 运行时，父线程事件里的 `subAgentActivity.agentThreadId` / `collabAgentToolCall.receiverThreadIds` 会触发一次 `[subagent] thread=<child-id> ...` 事件；子线程自身的工具/结束事件带 `subagent` 标记，不参与父线程文本拼接与 `turn/completed` 判定。
+
+示例：
+
+```bash
+ac thread list -s ac_codex_subagent_probe_2
+ac thread items 01a27c48-11f1-74e2-840e-b3916128f068 --limit 20
+ac thread items 01a27c48-11f1-74e2-840e-b3916128f068 --limit 1 --json
+```
 
 ## 配置文件
 

@@ -127,6 +127,25 @@ ac interrupt -s <session>      # 中断正在跑的 bg 回合（job -> interrupt
 
 没有 `-s/--session` 且没有 `AC_SESSION_ID` 时，`ac` 自动创建新的外层会话。`-s` 优先于环境变量；二者同时存在但不一致时会报错。同一编排任务必须使用同一个 `AC_STATE_DB`，否则外层 ID 找不到原来的后端映射，会被当作新会话。
 
+## 读取 Codex 线程与子 agent 记录（thread）
+
+Codex 在对话中调用 `spawn_agent` 时会创建子线程；`ac` 的 Codex 后端会按 `threadId`/`turnId` 过滤事件，子线程事件以 `[subagent]` 标记旁路输出，不会混入父线程答案，也不会让父回合提前结束。父线程事件里出现子线程 ID 时会打印一行 `[subagent] thread=<id> ...`。
+
+```bash
+# 列出某次 ac 会话对应 Codex 父线程的直接子线程
+ac thread list -s ac_codex_task
+ac thread list <parent-thread-id> --json
+
+# 倒序读取子线程最新记录（默认 --limit 20，最新在前）
+ac thread items <child-thread-id> --limit 20
+ac thread items <child-thread-id> --limit 1 --json
+ac thread items <child-thread-id> --turn <turn-id> --asc
+```
+
+- `thread list` 走 app-server `thread/list` + `parentThreadId`（initialize 自动声明 `experimentalApi` 能力）。
+- `thread items` 走 `thread/items/list` 倒序分页，直接返回最新记录，不解析 rollout 文件；`--json` 输出 `thread_id/data/nextCursor/backwardsCursor`。
+- `-s <ac-session>` 会从 `AC_STATE_DB` 解析该会话绑定的 Codex 线程 ID；`--server` 可覆盖 app-server 地址。
+
 ## 会话队列（serve / send / inbox / interrupt / steer / stop -s）
 
 同一个外层会话可以由一个常驻驱动按序消费消息：**当前轮结束后才取下一条，运行中追加的消息不会打断当前轮**。需要打断当前轮时用 `ac interrupt`；要"停下当前任务并立刻改指令"用 `ac steer`。队列与控制面在 `ac` 层实现，Kilo / OpenCode / Codex / ZCode 行为一致。

@@ -12,8 +12,9 @@ import os
 import socket
 import time
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
+
+from .codex_rpc import unix_socket_path
 
 try:
     import websocket
@@ -41,6 +42,9 @@ class CodexBackend:
         self._terminal: dict[str, Any] | None = None
         self._active_thread_id = ""
         self._active_turn_id = ""
+        # 当前轮里由父线程 spawn 出来的子线程；子线程事件单独归类，不进入父结果。
+        self._subagent_thread_ids: list[str] = []
+        self._seen_subagents: set[str] = set()
 
     def interrupt(self) -> bool:
         """通过第二条连接发送 ``turn/interrupt``。
@@ -104,6 +108,8 @@ class CodexBackend:
         self._text_by_item = {}
         self._text_order = []
         self._terminal = None
+        self._subagent_thread_ids = []
+        self._seen_subagents = set()
         try:
             self._ws = self._connect()
             self._request(
@@ -179,7 +185,7 @@ class CodexBackend:
     def _connect(self):
         assert websocket is not None
         if self.server_url == "unix://" or self.server_url.startswith("unix:///"):
-            path = _unix_socket_path(self.server_url)
+            path = unix_socket_path(self.server_url)
             raw_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             raw_socket.settimeout(min(self.timeout, 15))
             try:
@@ -269,7 +275,13 @@ class CodexBackend:
             raise BackendError(f"Codex 要求未支持的 server 请求：{method}")
         if not method:
             return
+        thread_id = _notification_thread_id(params)
+        if thread_id and self._active_thread_id and thread_id != self._active_thread_id:
+            self._consume_subagent(method, params, thread_id, on_event)
+            return
         if method == "item/agentMessage/delta":
+            if not self._matches_active_turn(params.get("turnId")):
+                return
             item_id = str(params.get("itemId") or "")
             delta = str(params.get("delta") or "")
             if item_id and item_id not in self._text_by_item:
@@ -289,7 +301,10 @@ class CodexBackend:
             )
             return
         if method == "item/completed":
+            if not self._matches_active_turn(params.get("turnId")):
+                return
             item = params.get("item") or {}
+            self._note_subagent_item(item, on_event)
             if item.get("type") == "agentMessage":
                 item_id = str(item.get("id") or "")
                 if item_id and item_id not in self._text_by_item:
@@ -303,12 +318,16 @@ class CodexBackend:
                         "tool": item.get("type", "item"),
                         "state": {"status": "completed"},
                         "item": item,
+                        "threadId": thread_id or None,
                     },
                 )
             return
         if method == "item/started":
+            if not self._matches_active_turn(params.get("turnId")):
+                return
             item = params.get("item") or {}
             if item:
+                self._note_subagent_item(item, on_event)
                 self._emit(
                     on_event,
                     {
@@ -316,21 +335,141 @@ class CodexBackend:
                         "tool": item.get("type", "item"),
                         "state": {"status": "started"},
                         "item": item,
+                        "threadId": thread_id or None,
                     },
                 )
             return
         if method == "turn/completed":
+            turn = params.get("turn") or {}
+            if not self._matches_active_turn(turn.get("id") or params.get("turnId")):
+                return
             self._terminal = params
             self._emit(
                 on_event,
                 {
                     "type": "step_finish",
-                    "reason": (params.get("turn") or {}).get("status", "completed"),
+                    "reason": turn.get("status", "completed"),
+                    "threadId": thread_id or None,
                 },
             )
             return
         if method in ("thread/started", "turn/started"):
-            self._emit(on_event, {"type": "step_start"})
+            if method == "turn/started":
+                turn = params.get("turn") or {}
+                if not self._matches_active_turn(turn.get("id") or params.get("turnId")):
+                    return
+            self._emit(on_event, {"type": "step_start", "threadId": thread_id or None})
+
+    def _matches_active_turn(self, turn_id: Any) -> bool:
+        """同线程事件只在活动 turn 上生效；缺少 turnId 的旧协议消息保持兼容。"""
+
+        if not turn_id:
+            return True
+        active = self._active_turn_id
+        return not active or str(turn_id) == active
+
+    def _consume_subagent(
+        self,
+        method: str,
+        params: dict[str, Any],
+        thread_id: str,
+        on_event: EventCallback | None,
+    ) -> None:
+        """子线程事件只做旁路观测，不影响父线程文本与结束判定。"""
+
+        if thread_id not in self._seen_subagents:
+            # 可能是同连接上其它桌面线程的新建事件；未在父线程里确认关联前忽略。
+            return
+        if method == "item/agentMessage/delta":
+            self._emit(
+                on_event,
+                {
+                    "type": "text_delta",
+                    "threadId": thread_id,
+                    "turnId": params.get("turnId"),
+                    "itemId": str(params.get("itemId") or ""),
+                    "text": str(params.get("delta") or ""),
+                    "subagent": True,
+                },
+            )
+            return
+        if method in ("item/started", "item/completed"):
+            item = params.get("item") or {}
+            if item and item.get("type") != "agentMessage":
+                self._emit(
+                    on_event,
+                    {
+                        "type": "tool_use",
+                        "tool": item.get("type", "item"),
+                        "state": {
+                            "status": "started" if method == "item/started" else "completed"
+                        },
+                        "item": item,
+                        "threadId": thread_id,
+                        "subagent": True,
+                    },
+                )
+            return
+        if method == "turn/completed":
+            self._emit(
+                on_event,
+                {
+                    "type": "step_finish",
+                    "reason": (params.get("turn") or {}).get("status", "completed"),
+                    "threadId": thread_id,
+                    "subagent": True,
+                },
+            )
+
+    def _note_subagent_item(
+        self,
+        item: dict[str, Any],
+        on_event: EventCallback | None,
+    ) -> None:
+        """从父线程的 collab/subAgent 条目里提取子线程 ID 并通知一次。"""
+
+        item_type = item.get("type")
+        if item_type == "subAgentActivity":
+            child = str(item.get("agentThreadId") or "")
+            self._note_subagent_thread(
+                child,
+                on_event,
+                kind=item.get("kind"),
+                agentPath=item.get("agentPath"),
+                model=item.get("model"),
+                reasoningEffort=item.get("reasoningEffort"),
+            )
+            return
+        if item_type == "collabAgentToolCall":
+            for child in item.get("receiverThreadIds") or []:
+                self._note_subagent_thread(
+                    str(child),
+                    on_event,
+                    tool=item.get("tool"),
+                    status=item.get("status"),
+                )
+
+    def _note_subagent_thread(
+        self,
+        child_thread_id: str,
+        on_event: EventCallback | None,
+        **info: Any,
+    ) -> None:
+        if (
+            not child_thread_id
+            or child_thread_id == self._active_thread_id
+            or child_thread_id in self._seen_subagents
+        ):
+            return
+        self._seen_subagents.add(child_thread_id)
+        self._subagent_thread_ids.append(child_thread_id)
+        event: dict[str, Any] = {
+            "type": "subagent_thread",
+            "threadId": child_thread_id,
+            "parentThreadId": self._active_thread_id or None,
+        }
+        event.update({key: value for key, value in info.items() if value is not None})
+        self._emit(on_event, event)
 
     def _emit(self, callback: EventCallback | None, event: dict[str, Any]) -> None:
         self._events.append(event)
@@ -384,10 +523,14 @@ class CodexBackend:
             self._ws = None
 
 
-def _unix_socket_path(server_url: str) -> str:
-    if server_url == "unix://":
-        return str(Path.home() / ".codex" / "app-server-control" / "app-server-control.sock")
-    return str(Path(server_url[len("unix://") :]).expanduser())
+def _notification_thread_id(params: dict[str, Any]) -> str:
+    thread_id = params.get("threadId")
+    if thread_id:
+        return str(thread_id)
+    thread = params.get("thread")
+    if isinstance(thread, dict) and thread.get("id"):
+        return str(thread["id"])
+    return ""
 
 
 def _codex_model(model: str, backend_error: type[RuntimeError]) -> str:
