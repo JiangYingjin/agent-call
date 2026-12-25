@@ -119,6 +119,16 @@ params:  {taskId: <sessionId>, workspacePath, workspaceIdentity?, runId?}
 - `ac` 的处理：中断由执行进程内的 watchdog 调 `stopGeneration`，`AgentResult.interrupted` 标记本轮实际触发过停止；driver 把消息记为 `interrupted` 并丢弃软停后的收尾文本。收尾文本仍留在 ZCode 会话历史里，后续轮次可以看到。
 - 用户从桌面端停止时，`zcode-agent` 会话的 `projection.status` 通常会变成 `interrupted`；`ac` 的 `_wait_for_turn` 同时覆盖 `interrupted`、`stop` 后 idle 无文本、正文含中断提示三种收口。
 
+### 2.7 会话重命名与 fork 的通道边界（2026-12-25 实测）
+
+`zcode-agent` 通道可用 `createSession` / `sendPrompt` / `readSession` / `resumeSession`，但**没有** `renameSession` / `forkSession`（调用返回 `Method not found`）。两者都属于 app-control / v4 命令：
+
+- rename：CLI 侧 `app.setCustomSessionTitle`；host 侧通过 v4 `renameSession` 命令转发。
+- fork：v4 `forkAssistant`，target 需要 `{rowId: number, entityId: string}`，且要求该行是 `canFork` 的稳定边界；rowId 来自桌面端 conversation projection，`ac` 无法可靠构造。
+- TUI `/fork` 是 checkpoint 语义，不等价于按消息边界分叉。
+
+因此 `ac` 提供 `ac rename`（显示层），实现见 `agent_call/session_rename.py`：直接更新 `~/.zcode/cli/db/db.sqlite` 的 `session.title/title_source='custom'` 与 `~/.zcode/v2/tasks-index.sqlite` 的 `tasks.title/title_overridden=1`；只改标题，桌面端刷新后可见。`ac fork` 未实现，需要分叉时使用桌面端或 TUI `/fork`。
+
 ---
 
 ## 三、桌面端可见性机制
