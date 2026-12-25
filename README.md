@@ -116,6 +116,7 @@ ac log <job> -f                # 跟随到结束
 ac wait <job>                  # 阻塞等待；退出码 = worker 真实退出码
 ac stop <job>                  # SIGTERM，必要时 SIGKILL
 ac interrupt -s <session>      # 中断正在跑的 bg 回合（job -> interrupted, exit 130）
+ac rename -s <session> "<标题>"   # 重命名 ZCode 会话标题（写会话库 + tasks-index，桌面端刷新后可见）
 ```
 
 - job 目录：`~/.local/state/agent-call/jobs/<job_id>/`，含 `meta.json`、`output.log`、成功时的 `result.json`。
@@ -124,6 +125,7 @@ ac interrupt -s <session>      # 中断正在跑的 bg 回合（job -> interrupt
 - `--retry N`：只重试可重试错误（流式中断、超时、连接失败）；每次尝试写入 `attempts`。中断前已有部分输出时会切换会话（记为 `session_switched_to`）。
 - `ac stop <job>` 是进程级停止（本地 worker 结束，远端回合可能短暂继续）；要按后端原生语义停当前回合用 `ac interrupt -s <session>`，job 会记为 `interrupted`、exit 130。
 - prompt 恰好是子命令词（`jobs`/`status`/…）时，用 `ac -- "jobs"` 强制按 prompt 处理。
+- `ac rename` 是 ZCode 专用：core 的 `zcode-agent` 通道没有 `renameSession`，ac 直接更新 `~/.zcode/cli/db/db.sqlite` 的 `session.title` 与 `~/.zcode/v2/tasks-index.sqlite` 的 `tasks.title`；只改显示标题，不触发桌面端实时事件，刷新任务列表后可见。
 
 没有 `-s/--session` 且没有 `AC_SESSION_ID` 时，`ac` 自动创建新的外层会话。`-s` 优先于环境变量；二者同时存在但不一致时会报错。同一编排任务必须使用同一个 `AC_STATE_DB`，否则外层 ID 找不到原来的后端映射，会被当作新会话。
 

@@ -86,6 +86,7 @@ CONTROL_COMMANDS = (
     "continue",
     "next",
     "session",
+    "rename",
     "busy",
     "thread",
 )
@@ -454,6 +455,8 @@ def _run_control_command(command: str, rest: list[str]) -> int:
         return _cmd_continue(args)
     if command == "session":
         return _cmd_session(args)
+    if command == "rename":
+        return _cmd_rename(args)
     if command == "busy":
         return _cmd_busy(args)
     if command == "thread":
@@ -634,6 +637,15 @@ def _control_parser(command: str) -> argparse.ArgumentParser:
             default=DEFAULT_TIMEOUT,
             help="zusage/zhandoff 观测超时秒数",
         )
+        parser.add_argument("--json", action="store_true")
+        return parser
+    if command == "rename":
+        parser = argparse.ArgumentParser(
+            prog="ac rename",
+            description="重命名 ZCode 会话标题（显示层；ac 直接写会话库与任务索引，桌面端刷新后可见）",
+        )
+        parser.add_argument("title", nargs="?", help="新标题；省略时从 stdin 读取")
+        parser.add_argument("-s", "--session", dest="session_id", required=True)
         parser.add_argument("--json", action="store_true")
         return parser
     if command == "session":
@@ -1213,6 +1225,33 @@ def _cmd_session(args: argparse.Namespace) -> int:
             f"goal={record.goal_id or '-'}\troot={record.root_session_id or '-'}\t"
             f"backend_session={record.backend_session_id or '-'}"
         )
+    return 0
+
+
+def _cmd_rename(args: argparse.Namespace) -> int:
+    from .session_rename import rename_session_title
+
+    raw = (args.session_id or "").strip()
+    if not raw:
+        raise ValueError("ac rename 需要 -s/--session")
+    store = SessionStore()
+    record = store.get(raw)
+    if record is not None:
+        if record.backend != "zcode":
+            raise ValueError(f"ac rename 目前只支持 zcode 后端（当前 {record.backend}）")
+        sid = record.backend_session_id or raw
+    else:
+        sid = raw
+    if not sid.startswith(("sess_", "session_")):
+        raise ValueError(
+            f"找不到 ac 会话 {raw!r}；也可直接传 ZCode session id（sess_...）"
+        )
+    title = args.title if args.title is not None else sys.stdin.read()
+    result = rename_session_title(sid, title)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(f"renamed {sid} -> {result['title']}")
     return 0
 
 
