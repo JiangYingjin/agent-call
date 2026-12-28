@@ -236,6 +236,16 @@ class SessionInbox:
             ).fetchone()
         return int(row["total"]) if row else 0
 
+    def active_count(self, conversation_id: str) -> int:
+        """未结算（pending / running）的消息数。"""
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) AS total FROM session_input "
+                "WHERE conversation_id = ? AND status IN (?, ?)",
+                (conversation_id, PENDING, RUNNING),
+            ).fetchone()
+        return int(row["total"]) if row else 0
+
     def move_pending(self, source: str, target: str) -> int:
         """把 source 的 pending 消息按序迁移到 target（同一条记录换会话）。
 

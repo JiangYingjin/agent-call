@@ -133,6 +133,8 @@ ac stop <job> [--force]
 
 job 目录为 `~/.local/state/agent-call/jobs/<job_id>/`：`meta.json`（含 `attempts`、`prompt_sha256`，不含明文）、`output.log`、成功时 `result.json`。`<job>` 支持完整 id、唯一前缀和 `last`。同一 session 的 job 串行；不同 session 并行。
 
+`ac wait` 对普通 job 等到 worker 终态（done/failed/interrupted）。对 `kind=serve` 的常驻驱动（`ac steer` / `ac send` 自动启动的 serve job），等到 inbox 队列清空（无 pending/running 消息）即返回 `status=idle`、`wait_result=idle`，不再等 `idle_timeout`；退出码 0 表示最近一条消息为 done 或尚无消息，1 表示最近消息失败/中断。要停常驻驱动用 `ac stop`。
+
 ## 会话队列（serve / send / inbox）
 
 ```bash
@@ -257,7 +259,7 @@ ac thread items 01a27c48-11f1-74e2-840e-b3916128f068 --limit 1 --json
 | `130` | `ac bg` / `ac wait` 的回合被用户中断；`ac wait` 被 Ctrl-C 中断 |
 | `137` / `143` | `ac stop` 强制/优雅停止 worker；`stop -s` 的驱动以 143 退出 |
 
-`ac wait <job>` 的退出码等于 worker 的真实退出码；job 失败时 `meta.exit_code` 同样非零。
+`ac wait <job>` 的退出码等于 worker 的真实退出码；job 失败时 `meta.exit_code` 同样非零。`kind=serve` 的 job 在队列清空时返回 `status=idle`：退出码 0 = 最近消息 done 或无消息，1 = 最近消息失败/中断。
 
 ## Codex 与桌面 Work 项目
 

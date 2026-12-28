@@ -572,12 +572,45 @@ def status_report(meta: dict[str, Any]) -> dict[str, Any]:
     return report
 
 
+def _serve_idle_meta(meta: dict[str, Any]) -> dict[str, Any] | None:
+    """serve job 队列清空（无 pending/running）时返回 idle 快照。
+
+    serve 驱动是常驻进程：处理完消息后仍保持 running 等下一轮（直到
+    idle_timeout 才退出）。``ac wait`` 对它的语义应是「当前队列处理完」，
+    而不是一直等到常驻进程退出（此前会白等到 1 小时 idle_timeout）。
+    """
+
+    if meta.get("kind") != "serve" or meta.get("status") not in ("queued", "running"):
+        return None
+    session_id = str(meta.get("current_session_id") or meta.get("session_id") or "")
+    if not session_id:
+        return None
+    try:
+        from .inbox import SessionInbox
+
+        inbox = SessionInbox()
+        if inbox.active_count(session_id) > 0:
+            return None
+        latest = inbox.list(session_id, limit=1)
+    except Exception:  # noqa: BLE001 - 读不到 inbox 时保持原等待语义
+        return None
+    result = dict(meta)
+    result["status"] = "idle"
+    result["wait_result"] = "idle"
+    last_status = latest[0].status if latest else None
+    result["exit_code"] = 0 if last_status in (None, "done") else 1
+    return result
+
+
 def wait_job(job: Job, poll: float = 0.3, timeout: float = 0) -> dict[str, Any]:
     deadline = time.monotonic() + timeout if timeout and timeout > 0 else None
     while True:
         meta = reconcile(job)
         if meta.get("status") in TERMINAL_STATES:
             return meta
+        idle = _serve_idle_meta(meta)
+        if idle is not None:
+            return idle
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError(f"等待 job 超时：{job.job_id}")
         time.sleep(poll)

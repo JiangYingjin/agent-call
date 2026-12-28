@@ -113,7 +113,7 @@ ac jobs                        # 最近任务：id/session/backend/status/耗时
 ac status <job>                # 状态、退出码、session、attempts
 ac log <job>                   # 输出日志
 ac log <job> -f                # 跟随到结束
-ac wait <job>                  # 阻塞等待；退出码 = worker 真实退出码
+ac wait <job>                  # 阻塞等待；普通 job 等终态，serve job 队列清空即返回 idle；退出码 = 真实/最近消息结果
 ac stop <job>                  # SIGTERM，必要时 SIGKILL
 ac interrupt -s <session>      # 中断正在跑的 bg 回合（job -> interrupted, exit 130）
 ac rename -s <session> "<标题>"   # 重命名 ZCode 会话标题（写会话库 + tasks-index，桌面端刷新后可见）
@@ -121,6 +121,7 @@ ac rename -s <session> "<标题>"   # 重命名 ZCode 会话标题（写会话�
 
 - job 目录：`~/.local/state/agent-call/jobs/<job_id>/`，含 `meta.json`、`output.log`、成功时的 `result.json`。
 - `meta.json` 只记 `prompt_sha256`，不存明文 prompt。
+- `ac wait <job>` 对普通 job 等 worker 终态；对 `kind=serve` 的常驻驱动（`ac steer`/`ac send` 自动启动的 serve job）在队列清空（inbox 无 pending/running 消息）时返回 `status=idle`（`wait_result=idle`，退出码 0=最近消息 done 或无消息、1=最近消息失败/中断），不再等 idle_timeout；要停常驻驱动用 `ac stop`。
 - 同一 session 的 job 串行（复用会话锁），不同 session 可并行。
 - `--retry N`：只重试可重试错误（流式中断、超时、连接失败）；每次尝试写入 `attempts`。中断前已有部分输出时会切换会话（记为 `session_switched_to`）。
 - `ac stop <job>` 是进程级停止（本地 worker 结束，远端回合可能短暂继续）；要按后端原生语义停当前回合用 `ac interrupt -s <session>`，job 会记为 `interrupted`、exit 130。
