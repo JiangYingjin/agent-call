@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import sys
 import threading
 import uuid
@@ -77,6 +78,7 @@ class _InterruptWatchdog(threading.Thread):
         backend_runner: Any,
         *,
         poll: float = 0.5,
+        external_stop: threading.Event | None = None,
     ):
         super().__init__(name="ac-interrupt-watchdog", daemon=True)
         self._control = control
@@ -84,6 +86,10 @@ class _InterruptWatchdog(threading.Thread):
         self._backend = backend_runner
         self._poll = poll
         self._stop_event = threading.Event()
+        # 进程收到 SIGTERM/SIGINT 时由 worker 置位：必须像控制面 stop 一样
+        # 调用后端原生中断，否则 kill worker 后 ZCode/Codex 的远端回合仍在跑。
+        self._external_stop = external_stop
+        self._external_handled = False
         state = control.state(conversation_id)
         self._seen_interrupt = state.interrupt_seq
         self._seen_stop = state.stop_seq
@@ -97,9 +103,15 @@ class _InterruptWatchdog(threading.Thread):
                 state = self._control.state(self._conversation_id)
             except Exception:  # noqa: BLE001 - 控制面读取失败不能影响任务
                 continue
+            external_pending = bool(
+                self._external_stop is not None
+                and self._external_stop.is_set()
+                and not self._external_handled
+            )
             pending = (
                 state.interrupt_seq > self._seen_interrupt
                 or state.stop_seq > self._seen_stop
+                or external_pending
             )
             if not pending:
                 continue
@@ -113,6 +125,8 @@ class _InterruptWatchdog(threading.Thread):
                 self.handled = True
                 self._seen_interrupt = state.interrupt_seq
                 self._seen_stop = state.stop_seq
+                if external_pending:
+                    self._external_handled = True
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -132,6 +146,7 @@ def run_agent(
     on_event: EventCallback | None = None,
     message_id: str | None = None,
     control: SessionControl | None = None,
+    external_stop: threading.Event | None = None,
 ) -> AgentResult:
     store = store or SessionStore()
     control = control or SessionControl(store.db_path)
@@ -142,6 +157,17 @@ def run_agent(
         record = store.get(conversation_id)
         watchdog: _InterruptWatchdog | None = None
         active_id = ""
+        # ac stop / 进程 SIGTERM 时，worker 不能直接退出：远端 ZCode/Codex 回合
+        # 会继续在 core 里跑（ZCode 桌面端仍显示 running）。把信号转成
+        # external_stop 事件，由 watchdog 调后端原生中断（ZCode stopGeneration /
+        # Codex turn/interrupt），等 run 返回后落 interrupted 终态。
+        stop_event = external_stop or threading.Event()
+        old_term = old_int = None
+        try:
+            old_term = signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
+            old_int = signal.signal(signal.SIGINT, lambda *_: stop_event.set())
+        except (ValueError, OSError):
+            pass
         try:
             if record is not None and record.status == "handoff":
                 from .handoff import HandoffLog
@@ -181,7 +207,12 @@ def run_agent(
                 run_kwargs["on_event"] = on_event
             active_id = message_id or f"turn:{os.getpid()}"
             control.set_active(conversation_id, active_id, os.getpid())
-            watchdog = _InterruptWatchdog(control, conversation_id, backend_runner)
+            watchdog = _InterruptWatchdog(
+                control,
+                conversation_id,
+                backend_runner,
+                external_stop=stop_event,
+            )
             watchdog.start()
             result = backend_runner.run(
                 prompt,
@@ -207,6 +238,10 @@ def run_agent(
                 watchdog.stop()
             if active_id:
                 control.clear_active(conversation_id, active_id)
+            if old_term is not None:
+                signal.signal(signal.SIGTERM, old_term)
+            if old_int is not None:
+                signal.signal(signal.SIGINT, old_int)
         # handoff 是粘滞状态：在途回合结束时不能把它覆盖回 ready，否则旧会话会被再次投递。
         current = store.get(conversation_id)
         final_status = "handoff" if current is not None and current.status == "handoff" else "ready"

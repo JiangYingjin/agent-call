@@ -3,6 +3,7 @@ import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 from agent_call import runtime
 from agent_call.backends import BackendResult
@@ -45,6 +46,14 @@ class FakeBackend:
         if on_event is not None:
             on_event({"type": "step_start"})
         return BackendResult("ok:" + prompt, backend_session_id or "ses_fake")
+
+
+class _FastWatchdog(runtime._InterruptWatchdog):
+    """轮询间隔缩短到 20ms，避免测试白等默认的 0.5s。"""
+
+    def __init__(self, *args, **kwargs):
+        kwargs["poll"] = 0.02
+        super().__init__(*args, **kwargs)
 
 
 class RuntimeTests(unittest.TestCase):
@@ -135,6 +144,44 @@ class RuntimeTests(unittest.TestCase):
                 self.assertTrue(BlockingBackend.instance.interrupted)
                 self.assertFalse(control.state("block-task").active)
                 self.assertEqual(store.get("block-task").status, "failed")
+        finally:
+            if old is None:
+                runtime.BACKENDS.pop("blocking", None)
+            else:
+                runtime.BACKENDS["blocking"] = old
+
+    def test_external_stop_calls_backend_and_marks_error(self):
+        """SIGTERM 路径：external_stop 置位后必须像控制面 stop 一样中断后端。"""
+        old = runtime.BACKENDS.get("blocking")
+        runtime.BACKENDS["blocking"] = BlockingBackend
+        try:
+            with TemporaryDirectory() as directory:
+                db = Path(directory) / "state.db"
+                store = SessionStore(db)
+                control = SessionControl(db)
+                external_stop = threading.Event()
+
+                def trigger():
+                    time.sleep(0.02)
+                    external_stop.set()
+
+                threading.Thread(target=trigger, daemon=True).start()
+                with mock.patch.object(runtime, "_InterruptWatchdog", _FastWatchdog), \
+                        self.assertRaises(runtime.AgentError) as caught:
+                    runtime.run_agent(
+                        "run",
+                        session_id="block-sigterm",
+                        backend="blocking",
+                        model="luna-fast",
+                        cwd=directory,
+                        server_url="http://fake",
+                        store=store,
+                        control=control,
+                        external_stop=external_stop,
+                    )
+                self.assertTrue(caught.exception.interrupted)
+                self.assertTrue(BlockingBackend.instance.interrupted)
+                self.assertFalse(control.state("block-sigterm").active)
         finally:
             if old is None:
                 runtime.BACKENDS.pop("blocking", None)

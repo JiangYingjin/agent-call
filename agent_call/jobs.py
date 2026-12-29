@@ -303,6 +303,7 @@ def run_with_retry(
     *,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     attempt_hook: Callable[[dict[str, Any]], None] | None = None,
+    external_stop: Any | None = None,
 ) -> AgentResult:
     """执行一次调用；仅对可重试错误重试，复用（必要时切换）会话。"""
 
@@ -320,6 +321,7 @@ def run_with_retry(
                 server_url=options.server_url,
                 timeout=options.timeout,
                 on_event=on_event,
+                external_stop=external_stop,
             )
         except Exception as exc:
             interrupted = bool(getattr(exc, "interrupted", False))
