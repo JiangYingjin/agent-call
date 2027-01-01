@@ -311,6 +311,8 @@ export AC_CWD=~/.agents
 
 `-v/--verbose` 会把后端实际返回的公开 reasoning 片段、工具调用、step 状态和结束信息格式化到 stderr；它不保证存在，也不代表模型未公开的隐藏思维链。stdout 仍只保留最终答案，因此可以安全地与管道组合。Kilo 从 JSONL 事件读取过程；OpenCode 2.x 监听 `/api/event`，1.x 回退带 `directory` 参数的 SSE `/event`。
 
+`--event-json` 把同样的过程事件以单行 `AC_EVENT <json>` 写到 stderr（仅前台，与 `-d` 互斥），供 Sortie 等编排器逐行消费；配合 `--json` 时最终结果仍在 stdout。`step_finish` 按 part id 去重，多次轮询不会重复累计 token。
+
 如果出现上下文串线，先检查是否错误继承了 `AC_SESSION_ID`，以及是否有两个进程同时使用同一个会话。`ac` 会对同一外层会话加锁，并固定其 backend、model、cwd 和 server。
 
 OpenCode 返回 401 时，确认 `OPENCODE_SERVER_PASSWORD` 与服务端一致（本机装了 `pass` 时会回退读取 `opencode/web/password` 条目）；用户名默认是 `opencode`，需要时用 `OPENCODE_SERVER_USERNAME` 覆盖。由进程管理器启动的服务，其环境变量不会自动注入到另一个终端进程。

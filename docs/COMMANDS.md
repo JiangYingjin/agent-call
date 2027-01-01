@@ -1,7 +1,7 @@
 # `ac` 命令参考
 
 创建日期：2026-09-14
-最后更新日期：2026-12-16
+最后更新日期：2027-01-01
 
 ## 主调用
 
@@ -25,6 +25,7 @@ agent-call [OPTIONS] [PROMPT]
 | `-d, --detach` | 配置文件 `detach_default` | 后台执行并立即返回 job id；别名 `ac bg` |
 | `--no-detach` | — | 强制前台执行，覆盖配置 |
 | `-v, --verbose` | 关闭 | 将公开 reasoning、工具调用和生命周期事件写入 stderr |
+| `--event-json` | 关闭 | 将结构化事件以 `AC_EVENT <json>` 行写入 stderr（仅前台，供编排器消费） |
 | `--json` | 关闭 | 输出一个 JSON 对象 |
 
 内置默认组合为 `backend=zcode`；ZCode 实际使用 `AC_ZCODE_MODEL=main`。`model=gateway/kilo` 仍是 OpenCode/Kilo 的通用默认值，接入自己的网关时请用 `AC_MODEL` 或 `--model` 指定实际模型名。
@@ -77,6 +78,8 @@ ac -v --backend opencode --model luna-fast "检查项目状态"
 ```
 
 `-v` 的过程输出在 stderr，最终文本仍在 stdout；只有后端实际返回的公开 reasoning 事件才会显示，不承诺提供隐藏思维链。Kilo 读取 JSONL 事件；OpenCode v2 监听 `/api/event`（`session.reasoning.delta`、`session.tool.*`、`session.step.*`、`session.execution.*`），v1 监听 `/event?directory=<cwd>`。
+
+`--event-json` 把同一批过程事件以单行 `AC_EVENT <json>` 写到 stderr，仅前台可用（与 `-d` 互斥），供 Sortie 等编排器逐行消费；事件类型包括 `session_status`、`reasoning_delta`、`tool_use`、`step_finish`、`error` 等，`step_finish` 按 part id 去重避免 token 重复累计。最终结果仍由 stdout 的 `--json` 对象给出。
 
 OpenCode 后端会自动探测 API 代际（`/api/info`），v2 使用 `/api/session`、`/api/session/{id}/prompt`、`/api/experimental/session/{id}/wait`、`/api/session/{id}/message`。`--timeout` 到期会调用 `/api/session/{id}/interrupt`，并把已创建的后端 session 写回状态库，之后可用 `ac -s <外层会话> ...` 继续同一后端会话。
 
