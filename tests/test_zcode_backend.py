@@ -7,6 +7,7 @@ from unittest import mock
 
 from agent_call.zcode_backend import (
     ZCodeBackend,
+    _message_events,
     _message_role,
     _message_text,
     _model_selection,
@@ -373,6 +374,29 @@ class BackendFlowTests(unittest.TestCase):
         with mock.patch.dict("os.environ", {"AC_ZCODE_AUTO_PROJECT": "0"}, clear=False):
             with self.assertRaisesRegex(Exception, "AC_ZCODE_PROJECT_ID"):
                 backend._create_session(workspace)
+
+
+class MessageEventsTests(unittest.TestCase):
+    def test_step_finish_deduplicated_across_polls(self):
+        messages = [
+            {
+                "info": {"role": "assistant"},
+                "parts": [
+                    {
+                        "type": "step-finish",
+                        "partId": "step-1",
+                        "tokens": {"input": 10, "output": 2},
+                    }
+                ],
+            }
+        ]
+        emitted: dict[str, str] = {}
+        seen_tools: set[str] = set()
+        seen_steps: set[str] = set()
+        first = _message_events(messages, emitted, seen_tools, seen_steps)
+        second = _message_events(messages, emitted, seen_tools, seen_steps)
+        self.assertEqual([event["type"] for event in first], ["step_finish"])
+        self.assertEqual(second, [])
 
 
 if __name__ == "__main__":

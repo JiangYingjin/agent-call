@@ -450,6 +450,7 @@ class ZCodeBackend:
         events: list[dict[str, Any]] = []
         emitted: dict[str, str] = {}
         seen_tools: set[str] = set()
+        seen_steps: set[str] = set()
         last_status: str | None = None
         stable = 0
         seen_running = False
@@ -481,7 +482,7 @@ class ZCodeBackend:
                 last_status = status
                 _record(events, on_event, {"type": "session_status", "status": status})
 
-            for event in _message_events(messages, emitted, seen_tools):
+            for event in _message_events(messages, emitted, seen_tools, seen_steps):
                 _record(events, on_event, event)
 
             assistant_texts = [
@@ -735,6 +736,7 @@ def _message_events(
     messages: list[dict[str, Any]],
     emitted: dict[str, str],
     seen_tools: set[str],
+    seen_steps: set[str],
 ) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
     for message in messages:
@@ -757,6 +759,13 @@ def _message_events(
                 seen_tools.add(key)
                 events.append({"type": "tool_use", "part": part})
             elif part_type == "step-finish":
+                # 同一 part 会在多次轮询里重复出现，按 partId 去重，
+                # 否则每个 token 数字会被重复计费。
+                step_key = part_id or str(part.get("messageId") or "")
+                if step_key and step_key in seen_steps:
+                    continue
+                if step_key:
+                    seen_steps.add(step_key)
                 events.append({"type": "step_finish", "part": part})
     return events
 
