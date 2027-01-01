@@ -6,6 +6,8 @@
 
 本文记录 `ac -b zcode` 的实现依据：ZCode 的 core 进程、v4 channel 协议、`zcode-agent` 方法集，以及「为什么只有走 core 才能让 ZCode 桌面端实时看到会话」的实测证据。代码实现见 `agent_call/zcode_backend.py`。
 
+> 整体架构（桌面端 GUI / core / 数据 / 协议的分层与全量 channel、方法面）见 `~/.agents/docs/zcode/zcode-ade-architecture.md`。
+
 ---
 
 ## 一、结论先行
