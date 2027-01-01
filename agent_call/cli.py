@@ -144,6 +144,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="将 reasoning、工具调用和进度输出到 stderr")
     parser.add_argument("--json", action="store_true", help="以单个 JSON 对象输出结果")
+    parser.add_argument(
+        "--event-json",
+        action="store_true",
+        help="将结构化事件以 AC_EVENT <json> 行输出到 stderr（仅前台，供编排器消费）",
+    )
     return parser
 
 
@@ -236,6 +241,9 @@ def _run_agent_command(argv: list[str]) -> int:
     detach = config.detach_default if args.detach is None else args.detach
 
     if detach:
+        if args.event_json:
+            print("ac: --event-json 仅支持前台执行（不要与 -d/--detach 同用）", file=sys.stderr)
+            return 2
         return _start_detached(
             args, prompt, backend=backend, model=model, cwd=cwd, server=server, retries=retries
         )
@@ -253,7 +261,9 @@ def _run_agent_command(argv: list[str]) -> int:
         result = run_with_retry(
             prompt,
             options,
-            on_event=_print_event if args.verbose else None,
+            on_event=_print_event_json if args.event_json else (
+                _print_event if args.verbose else None
+            ),
             attempt_hook=_print_attempt if retries else None,
         )
     except Exception as exc:  # noqa: BLE001 - CLI 统一转成非零退出码
@@ -389,6 +399,15 @@ def _print_attempt(attempt: dict[str, Any]) -> None:
 def _print_event(event: dict) -> None:
     for line in format_event(event):
         print(line, file=sys.stderr, flush=True)
+
+
+def _print_event_json(event: dict) -> None:
+    """把结构化事件写成单行 JSON，供 Sortie 等编排器逐行消费。"""
+    print(
+        "AC_EVENT " + json.dumps(event, ensure_ascii=False, separators=(",", ":")),
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 # ---- job 子命令 ----
