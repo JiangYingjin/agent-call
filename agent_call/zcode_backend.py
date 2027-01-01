@@ -482,7 +482,9 @@ class ZCodeBackend:
                 last_status = status
                 _record(events, on_event, {"type": "session_status", "status": status})
 
-            for event in _message_events(messages, emitted, seen_tools, seen_steps):
+            # 只把本回合新增的消息映射成事件；续跑时历史消息的
+            # step_finish/tool_use 不能再次上报，否则会被重复计费/重放。
+            for event in _message_events(messages[base_count:], emitted, seen_tools, seen_steps):
                 _record(events, on_event, event)
 
             assistant_texts = [
@@ -755,6 +757,12 @@ def _message_events(
             elif part_type == "tool":
                 key = str(part.get("callID") or part_id)
                 if key in seen_tools:
+                    continue
+                state = part.get("state") or {}
+                status = str(state.get("status") or "")
+                # 只在工具到达终态时发一次；running 时先记下，等完成后再发，
+                # 否则首轮 running 会把后续 completed 事件永久吞掉。
+                if status not in ("completed", "success", "error", "failed"):
                     continue
                 seen_tools.add(key)
                 events.append({"type": "tool_use", "part": part})
